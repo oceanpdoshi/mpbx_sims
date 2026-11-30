@@ -31,7 +31,8 @@
 #     python eta_pred_2799_DOIs.py                    DEVICE as set in the config cell
 #     python eta_pred_2799_DOIs.py DEV20_1.6um        any key of DEVICES
 #     add --batch to run headless (no windows: figures are closed instead of shown)
-# SAVE_FIGS (on by default, with or without --batch) writes the eta map, the broadening plots and a CSV table.
+# SAVE_FIGS (on by default, with or without --batch) writes every figure except the boxcar / FFT diagnostics as
+# .svg (dense data rasterized at 300 dpi), plus a CSV table, to local_mode_solve/results/eta_pred_2799_DOIs/.
 
 #%% Imports and paths
 import json
@@ -88,9 +89,75 @@ def show(fig=None):
         plt.show()
 
 
+def save_fig(fig, name):
+    """With SAVE_FIGS: OUT_DIR/Praevium2799_<DEVICE>_MPBX_<name>.svg. Text and axes stay vector; artists created
+    with rasterized=True (fields, maps, dense curves) are embedded as 300 dpi images, which keeps the SVG small."""
+    if SAVE_FIGS:
+        fig.savefig(os.path.join(OUT_DIR, f"Praevium2799_{DEVICE}_MPBX_{name}.svg"), dpi=300, bbox_inches="tight", transparent=True)
+
+
 Z_0 = mu_0 * C_SI                                     # [Ohm] impedance of free space
 UM = 1e-6                                             # [m / um]
 C_UM = C_SI / UM                                      # [um/s] speed of light (td.C_0)
+
+#%% Unit conversions and Miller's rule for chi2(lambda)
+def alpha_dB_per_cm_to_per_m(alpha_dB_cm):
+    """Power attenuation coefficient: alpha [dB/cm] -> alpha [1/m], with P(z) = P(0) e^{-alpha z}.
+
+    Loss in dB over length L is 10 log10(e) * alpha * L, so alpha [1/m] = alpha [dB/cm] * 100 * ln(10) / 10
+    (~23.03 per dB/cm). Works elementwise on arrays.
+    """
+    return np.asarray(alpha_dB_cm) * 100.0 * np.log(10) / 10.0
+
+
+def alpha_per_m_to_dB_per_cm(alpha_per_m):
+    """Inverse of alpha_dB_per_cm_to_per_m: power attenuation alpha [1/m] -> [dB/cm]."""
+    return np.asarray(alpha_per_m) * 10.0 / (100.0 * np.log(10))
+
+
+# Sellmeier equations for bulk MgO:LN, D. Matsuda et al. Proc. SPIE 9347, 93471S (2015), lambda in um.
+# The MPBX runs use the same model (mpbjax.materials.MgO_LiNbO3_matsuda); checked against the stored n_e below.
+no_sq = lambda wl: 4.8898 + 0.11738 / (wl**2 - 0.04564) - 0.02662 * wl**2          # noqa: E731
+ne_sq = lambda wl: 4.54514 + 0.096471 / (wl**2 - 0.043763) - 0.021502 * wl**2      # noqa: E731
+
+# In-house VASE fit of NanoLN sample - for all future mode solves. 
+# no_sq = lambda wl: 4.8898 + 0.11738 / (wl**2 - 0.04564) - 0.02828 * wl**2         # noqa: E731
+# ne_sq = lambda wl: 4.54514 + 0.096471 / (wl**2 - 0.043763) - 0.02563 * wl**2      # noqa: E731
+
+##### Miller's rule: wavelength scaling of chi2 (Ettoumi et al., Opt. Express 18, 6613 (2010), Eqs. 1, 23, 27) #####
+#   chi2_zzz(w3; w1, w2)       chi1_zz(w3) * chi1_zz(w1) * chi1_zz(w2)
+#   ---------------------  =  ----------------------------------------- ,   chi1_zz(w) = n_e(w)^2 - 1,   w3 = w1 + w2
+#   chi2_zzz(w3'; w1', w2')    chi1_zz(w3') * chi1_zz(w1') * chi1_zz(w2')
+# For SHG (w1 = w2 = w, w3 = 2w):  chi2(lam) = chi2(lam_ref) * [chi1(lam/2) chi1(lam)^2] / [chi1(lam_ref/2) chi1(lam_ref)^2]
+
+##### Shoji et al. (1997) reference values for congruent LN (ballpark numbers) #####
+REF_SHOJI_CHI2_1313nm = 2 * 19.5e-12   # [m/V]
+REF_SHOJI_CHI2_1064nm = 2 * 25.2e-12   # [m/V]
+REF_SHOJI_CHI2_852nm = 2 * 25.7e-12    # [m/V]
+
+def chi1_e(lam_um):
+    """Linear susceptibility seen by z-polarized light, from the Matsuda (2015) MgO:LN n_e Sellmeier."""
+    return ne_sq(lam_um) - 1.0
+
+
+def miller_scale(lam_1, lam_2, lam_1_ref, lam_2_ref, chi1=chi1_e):
+    """chi2(w3; w1, w2) / chi2(w3_ref; w1_ref, w2_ref) for sum-frequency mixing, wavelengths in um.
+
+    lam_3 follows from energy conservation, 1/lam_3 = 1/lam_1 + 1/lam_2. Works elementwise on arrays.
+    """
+    lam_3 = 1.0 / (1.0 / lam_1 + 1.0 / lam_2)
+    lam_3_ref = 1.0 / (1.0 / lam_1_ref + 1.0 / lam_2_ref)
+    return (chi1(lam_3) * chi1(lam_1) * chi1(lam_2)) / (chi1(lam_3_ref) * chi1(lam_1_ref) * chi1(lam_2_ref))
+
+
+def chi2_shg(lam_FH, chi2_ref=2 * 24.0e-12, lam_FH_ref=1.55):
+    """chi2 for SHG of FH wavelength lam_FH [um], given chi2_ref for SHG of lam_FH_ref [um]. Same units as chi2_ref."""
+    return chi2_ref * miller_scale(lam_FH, lam_FH, lam_FH_ref, lam_FH_ref)
+
+
+for lam in (1.0, 1.064, 1.17, 1.31, 1.55, 2.0):
+    print(f"lambda_FH = {lam * 1e3:6.0f} nm -> chi2_33 = {chi2_shg(lam) * 1e12:6.2f} pm/V, d_33 = {chi2_shg(lam)/2 * 1e12:6.2f} pm/V "
+          f"(x{miller_scale(lam, lam, 1.55, 1.55):.3f} vs. 1550 nm)")
 
 #%% Configuration: device, mode-solver runs, measured scans
 # Each device fixes the waveguide width (-> MPBX run), the FH window for Delta k / eta, and the measured-scan
@@ -105,21 +172,32 @@ C_UM = C_SI / UM                                      # [um/s] speed of light (t
 #                       with the Tidy3D modes their May-2026 scans give F < 0 / F > 1; the Sept-2026 ones give
 #                       F = 0.441 (DEV20, the value noted in cell 16) and F = 0.600 (DEV21))
 #   eta_meas_peak       measured peak eta [%/W/cm^2] for the last comparison plot (None -> skip that plot)
+#   xaxis_nm            SH-wavelength axis (lambda_FH / 2) of the two inhomogeneous-broadening plots:
+#                       dict(min, max, step) [nm];
+#                       the plot starts at min and ends at max exactly, with major ticks every step
 DEVICES = {
-    "DEV14_1.8um": dict(width_nm=1800, band="O", wav_fh_sel=(1.320, 1.380),
+    "DEV14_1.8um": dict(width_nm=1800, band="O", wav_fh_sel=(1.320, 1.380), alpha_1_dB_per_cm=2.0, alpha_2_dB_per_cm=5.0,
+                        chi2_max=chi2_shg(1.345, chi2_ref=REF_SHOJI_CHI2_1313nm, lam_FH_ref=1.313) * (2 / np.pi) * 0.95 * 0.96 * 0.98,  # mu_DC, sigma_DC, P_mr correction factors.
                         int_window_nm=(1330.0, 1363.0), baseline_windows_nm=[(1320.0, 1330.0), (1360.0, 1370.0)],
-                        fringe_nm=None, scan_min_date=None, eta_meas_peak=948.0),
-    "DEV20_1.6um": dict(width_nm=1600, band="C", wav_fh_sel=(1.48, 1.60),
+                        fringe_nm=None, scan_min_date=None, eta_meas_peak=1384.0,
+                        xaxis_nm=dict(min=1330/2.0, max=1360/2.0, step=10/2.0)),
+    "DEV20_1.6um": dict(width_nm=1600, band="C", wav_fh_sel=(1.48, 1.60), alpha_1_dB_per_cm=1.0, alpha_2_dB_per_cm=3.0,
+                        chi2_max=chi2_shg(1.490, chi2_ref=REF_SHOJI_CHI2_1064nm, lam_FH_ref=1.064) * (2 / np.pi) * 0.92 * 0.98 * 0.95,  # mu_DC, sigma_DC, P_mr correction factors.
                         int_window_nm=(1470.0, 1530.0), baseline_windows_nm=[(1550.0, 1570.0)],
-                        fringe_nm=None, scan_min_date=datetime(2026, 9, 1), eta_meas_peak=None),
-    "DEV21_1.6um": dict(width_nm=1600, band="C", wav_fh_sel=(1.48, 1.60),
+                        fringe_nm=None, scan_min_date=datetime(2026, 9, 1), eta_meas_peak=1114.0,
+                        xaxis_nm=dict(min=1470/2.0, max=1520/2.0, step=10/2.0)),
+    "DEV21_1.6um": dict(width_nm=1600, band="C", wav_fh_sel=(1.48, 1.60), alpha_1_dB_per_cm=1.0, alpha_2_dB_per_cm=3.0,
+                        chi2_max=chi2_shg(1.505, chi2_ref=REF_SHOJI_CHI2_1064nm, lam_FH_ref=1.064) * (2 / np.pi) * 0.93 * 0.92 * 0.96,  # mu_DC, sigma_DC, P_mr correction factors.
                         int_window_nm=(1485.0, 1540.0), baseline_windows_nm=[(1470.0, 1482.0), (1555.0, 1580.0)],
-                        fringe_nm=None, scan_min_date=datetime(2026, 9, 1), eta_meas_peak=None),
-    "DEV19_1.6um": dict(width_nm=1600, band="Yb", wav_fh_sel=(1.140, 1.180),
+                        fringe_nm=None, scan_min_date=datetime(2026, 9, 1), eta_meas_peak=1960.0,
+                        xaxis_nm=dict(min=1480/2.0, max=1540/2.0, step=20/2.0)),
+    "DEV19_1.6um": dict(width_nm=1600, band="Yb", wav_fh_sel=(1.140, 1.180), alpha_1_dB_per_cm=3.0, alpha_2_dB_per_cm=10.0,
+                        chi2_max=chi2_shg(1.168, chi2_ref=REF_SHOJI_CHI2_1064nm, lam_FH_ref=1.064) * (2 / np.pi) * 0.95 * 0.92 * 0.99,  # mu_DC, sigma_DC, P_mr correction factors.
                         int_window_nm=(1150.0, None), baseline_windows_nm=[(1150.0, 1160.0)],
-                        fringe_nm=0.024, scan_min_date=None, eta_meas_peak=None),   # VCSEL: fringe period set by hand
+                        fringe_nm=0.024, scan_min_date=None, eta_meas_peak=1147.0,     # VCSEL: fringe period set by hand
+                        xaxis_nm=dict(min=1160/2.0, max=1180/2.0, step=2)),
 }
-DEVICE = "DEV14_1.8um"
+DEVICE = "DEV14_1.8um" # TODO - this is where you select the device.
 _cli = [a for a in sys.argv[1:] if a in DEVICES]      # command-line override (ignored in a Jupyter kernel)
 if "ipykernel" not in sys.modules:                    # a mistyped device name must not run the default device
     _bad = [a for a in sys.argv[1:] if not a.startswith("-") and a not in DEVICES]
@@ -149,68 +227,12 @@ O_BAND_CW_SPECTRA_DIR = os.path.join(SCAN_BASE_DIR, "CW_QPM_Spectra_Santec-TSL-5
 YB_BAND_CW_SPECTRA_DIR = os.path.join(SCAN_BASE_DIR, "CW_QPM_Spectra_VCSEL")
 BAND_DIRS = {"C": C_BAND_CW_SPECTRA_DIR, "O": O_BAND_CW_SPECTRA_DIR, "Yb": YB_BAND_CW_SPECTRA_DIR}
 
-SAVE_FIGS = True                                      # write the eta map / broadening figures + a CSV table
+SAVE_FIGS = True                                      # write the figures (.svg, via save_fig) + a CSV table
 OUT_DIR = os.path.join(HERE, "results", "eta_pred_2799_DOIs")   # local_mode_solve/results/ is git-ignored
 if SAVE_FIGS:
     os.makedirs(OUT_DIR, exist_ok=True)
 
 print(f"Device {DEVICE}: top width {dev['width_nm']} nm, {dev['band']}-band, FH window {dev['wav_fh_sel']} um")
-
-#%% Unit conversions and Miller's rule for chi2(lambda)
-def alpha_dB_per_cm_to_per_m(alpha_dB_cm):
-    """Power attenuation coefficient: alpha [dB/cm] -> alpha [1/m], with P(z) = P(0) e^{-alpha z}.
-
-    Loss in dB over length L is 10 log10(e) * alpha * L, so alpha [1/m] = alpha [dB/cm] * 100 * ln(10) / 10
-    (~23.03 per dB/cm). Works elementwise on arrays.
-    """
-    return np.asarray(alpha_dB_cm) * 100.0 * np.log(10) / 10.0
-
-
-def alpha_per_m_to_dB_per_cm(alpha_per_m):
-    """Inverse of alpha_dB_per_cm_to_per_m: power attenuation alpha [1/m] -> [dB/cm]."""
-    return np.asarray(alpha_per_m) * 10.0 / (100.0 * np.log(10))
-
-
-# Sellmeier equations for bulk MgO:LN, D. Matsuda et al. Proc. SPIE 9347, 93471S (2015), lambda in um.
-# The MPBX runs use the same model (mpbjax.materials.MgO_LiNbO3_matsuda); checked against the stored n_e below.
-no_sq = lambda wl: 4.8898 + 0.11738 / (wl**2 - 0.04564) - 0.02662 * wl**2          # noqa: E731
-ne_sq = lambda wl: 4.54514 + 0.096471 / (wl**2 - 0.043763) - 0.021502 * wl**2      # noqa: E731
-
-##### Miller's rule: wavelength scaling of chi2 (Ettoumi et al., Opt. Express 18, 6613 (2010), Eqs. 1, 23, 27) #####
-#   chi2_zzz(w3; w1, w2)       chi1_zz(w3) * chi1_zz(w1) * chi1_zz(w2)
-#   ---------------------  =  ----------------------------------------- ,   chi1_zz(w) = n_e(w)^2 - 1,   w3 = w1 + w2
-#   chi2_zzz(w3'; w1', w2')    chi1_zz(w3') * chi1_zz(w1') * chi1_zz(w2')
-# For SHG (w1 = w2 = w, w3 = 2w):  chi2(lam) = chi2(lam_ref) * [chi1(lam/2) chi1(lam)^2] / [chi1(lam_ref/2) chi1(lam_ref)^2]
-
-##### Shoji et al. (1997) reference values for congruent LN (ballpark numbers) #####
-REF_SHOJI_CHI2_1313nm = 2 * 19.5e-12   # [m/V]
-REF_SHOJI_CHI2_1064nm = 2 * 25.2e-12   # [m/V]
-REF_SHOJI_CHI2_852nm = 2 * 25.7e-12    # [m/V]
-
-
-def chi1_e(lam_um):
-    """Linear susceptibility seen by z-polarized light, from the Matsuda (2015) MgO:LN n_e Sellmeier."""
-    return ne_sq(lam_um) - 1.0
-
-
-def miller_scale(lam_1, lam_2, lam_1_ref, lam_2_ref, chi1=chi1_e):
-    """chi2(w3; w1, w2) / chi2(w3_ref; w1_ref, w2_ref) for sum-frequency mixing, wavelengths in um.
-
-    lam_3 follows from energy conservation, 1/lam_3 = 1/lam_1 + 1/lam_2. Works elementwise on arrays.
-    """
-    lam_3 = 1.0 / (1.0 / lam_1 + 1.0 / lam_2)
-    lam_3_ref = 1.0 / (1.0 / lam_1_ref + 1.0 / lam_2_ref)
-    return (chi1(lam_3) * chi1(lam_1) * chi1(lam_2)) / (chi1(lam_3_ref) * chi1(lam_1_ref) * chi1(lam_2_ref))
-
-
-def chi2_shg(lam_FH, chi2_ref=2 * 24.0e-12, lam_FH_ref=1.55):
-    """chi2 for SHG of FH wavelength lam_FH [um], given chi2_ref for SHG of lam_FH_ref [um]. Same units as chi2_ref."""
-    return chi2_ref * miller_scale(lam_FH, lam_FH, lam_FH_ref, lam_FH_ref)
-
-
-for lam in (1.0, 1.064, 1.17, 1.31, 1.55, 2.0):
-    print(f"lambda_FH = {lam * 1e3:6.0f} nm -> chi2_33 = {chi2_shg(lam) * 1e12:6.2f} pm/V, d_33 = {chi2_shg(lam)/2 * 1e12:6.2f} pm/V "
-          f"(x{miller_scale(lam, lam, 1.55, 1.55):.3f} vs. 1550 nm)")
 
 #%% [markdown]
 # #### Load the mode solver data
@@ -379,6 +401,7 @@ for fig_r, mode_idx in enumerate(fd["modes"]):
             if 0 < t_clad_um < np.inf:                    # SiO2 / air surface of the planar cladding
                 ax.axhline(y_LN_top + t_clad_um, color="white", lw=0.5, ls="--")
         fig.colorbar(im, ax=ax, shrink=0.9)
+save_fig(fig, f"mode-fields_{fd['lam'] * 1e3:.0f}nm")
 show(fig)
 
 #%% [markdown]
@@ -389,11 +412,15 @@ show(fig)
 NATURE_RC = {
     "font.family": "sans-serif",
     "font.sans-serif": ["Arial", "Helvetica", "DejaVu Sans"],
-    "mathtext.default": "regular",
-    "axes.labelsize": 22,
-    "xtick.labelsize": 20,
-    "ytick.labelsize": 20,
-    "legend.fontsize": 17,
+    # "mathtext.default": "regular",
+    "mathtext.fontset": "custom",
+    "mathtext.rm": "Arial",
+    "mathtext.it": "Arial:italic",
+    "mathtext.bf": "Arial:bold",
+    "axes.labelsize": 14,
+    "xtick.labelsize": 12,
+    "ytick.labelsize": 12,
+    "legend.fontsize": 12,
     "axes.linewidth": 1.2,
     "axes.edgecolor": "black",
     "axes.spines.top": True,
@@ -425,11 +452,12 @@ NATURE_RC = {
 # so identity never relies on color alone. Black is reserved for the TE00 overlay.
 MODE_COLORS = ["#D55E00", "#0072B2", "#009E73", "#E69F00", "#CC79A7", "#56B4E9", "#F0E442", "#999999"]
 MODE_MARKERS = ["o", "s", "D", "^", "v", "<", ">", "p"]
-MARKER_SIZE = 8
-MARKER_EDGE = dict(markeredgecolor="black", markeredgewidth=0.9)
+MARKER_SIZE = 4
+MARKER_EDGE = dict(markeredgecolor="black", markeredgewidth=0.5)
 LINE_W = 2.0
-TE00_STYLE = dict(color="black", lw=2.5, ls=(0, (4, 2.5)))  # dashed, drawn on top of every mode
+TE00_STYLE = dict(color="black", lw=2.5, ls=":")     # dotted, drawn on top of every mode
 N_MODES_DISP_PLOT = 6                                 # mode indices 0 .. N-1 (the Tidy3D run solved 6 modes)
+LEGEND_NCOL = 1                                       # legend columns (upper right, inside the axes)
 
 
 def neff_table(idx):
@@ -457,43 +485,100 @@ def nice_step(span, target_ticks=6):
     return min((s * mag for s in (1, 2, 5, 10)), key=lambda s: abs(s - raw))
 
 
-def plot_neff_vs_wavelength(idx, title, x_major=None, x_minor=None, y_major=0.05, y_minor=0.025):
+def next_nice_step(step):
+    """The next larger round tick spacing after `step` (1 -> 2 -> 5 -> 10 x 10^k)."""
+    mag = 10 ** np.floor(np.log10(step) + 1e-9)
+    return next(s * mag for s in (2, 5, 10, 20) if s * mag > step * (1 + 1e-9))
+
+
+def _boxes_touch(a, b, gap):
+    """True if two display-space bounding boxes overlap or are closer than gap [px]."""
+    return not (a.x1 + gap < b.x0 or b.x1 + gap < a.x0 or a.y1 + gap < b.y0 or b.y1 + gap < a.y0)
+
+
+def ticks_edge_to_edge(ax, x_range, y_range, x_major, y_major, gap_pt=3.0, max_iter=20):
+    """Axis limits snapped outward to whole major ticks, so the first and last major ticks sit on the plot edges.
+
+    Then the tick labels are drawn and checked: if two neighbouring labels on an axis are closer than gap_pt,
+    that axis's major step goes to the next round value (minor = major / 2); if the x and y labels meet in the
+    lower-left corner, the x labels are moved down (larger pad). Repeats until nothing touches.
+    """
+    fig = ax.figure
+    gap = gap_pt * fig.dpi / 72
+    for _ in range(max_iter):
+        for axis, (lo, hi), step, setlim in ((ax.xaxis, x_range, x_major, ax.set_xlim),
+                                             (ax.yaxis, y_range, y_major, ax.set_ylim)):
+            setlim(np.floor(lo / step + 1e-9) * step, np.ceil(hi / step - 1e-9) * step)
+            axis.set_major_locator(MultipleLocator(step))
+            axis.set_minor_locator(MultipleLocator(step / 2))
+        fig.canvas.draw()
+        xl = sorted((t.get_window_extent() for t in ax.get_xticklabels() if t.get_text()), key=lambda b: b.x0)
+        yl = sorted((t.get_window_extent() for t in ax.get_yticklabels() if t.get_text()), key=lambda b: b.y0)
+        if any(a.x1 + gap > b.x0 for a, b in zip(xl, xl[1:])):
+            x_major = next_nice_step(x_major)
+        elif any(a.y1 + gap > b.y0 for a, b in zip(yl, yl[1:])):
+            y_major = next_nice_step(y_major)
+        elif xl and yl and _boxes_touch(xl[0], yl[0], gap):
+            ax.tick_params(axis="x", which="major", pad=ax.xaxis.get_major_ticks()[0].get_pad() + 2)
+        else:
+            return x_major, y_major
+    return x_major, y_major
+
+
+def legend_covers_data(ax, leg, gap_pt=3.0):
+    """True if any plotted data point (plus its marker radius and gap_pt) falls inside the legend box.
+    Needs a drawn canvas (ticks_edge_to_edge draws it)."""
+    bb = leg.get_window_extent()
+    pad = (MARKER_SIZE / 2 + gap_pt) * ax.figure.dpi / 72
+    for line in ax.get_lines():
+        xy = line.get_xydata()
+        xy = xy[np.isfinite(xy).all(axis=1)]
+        if xy.size:
+            px, py = ax.transData.transform(xy).T
+            if np.any((px > bb.x0 - pad) & (px < bb.x1 + pad) & (py > bb.y0 - pad) & (py < bb.y1 + pad)):
+                return True
+    return False
+
+
+def plot_neff_vs_wavelength(idx, title, x_major=None, y_major=0.05, figsize=(8.5, 9/10*8.5)):
     """n_eff of mode indices 0 .. N_MODES_DISP_PLOT-1 at the mode-table rows idx, with the TE00 track on top.
-    x_major / x_minor [nm]: tick spacing; if None, chosen from the wavelength span (~6 labelled ticks)."""
+    x_major [nm] / y_major: starting major-tick spacing (minor = major / 2); x_major None -> ~6 ticks across the span.
+    Both are raised to the next round value if their tick labels would touch (ticks_edge_to_edge)."""
     neff, _ = neff_table(idx)
     te00_neff, te00_idx = te00_series(idx)
     x = neff.index.to_numpy()
 
-    fig, ax = plt.subplots(figsize=(8, 6.4))
+    fig, ax = plt.subplots(figsize=figsize)
     handles = []
     for m in neff.columns:
         c, mk = MODE_COLORS[m % len(MODE_COLORS)], MODE_MARKERS[m % len(MODE_MARKERS)]
-        ax.plot(x, neff[m], color=c, lw=LINE_W, zorder=3)
-        ax.plot(x, neff[m], ls="none", marker=mk, ms=MARKER_SIZE, markerfacecolor=c, zorder=4, clip_on=False, **MARKER_EDGE)
+        ax.plot(x, neff[m], color=c, lw=LINE_W, zorder=3, rasterized=True)
+        ax.plot(x, neff[m], ls="none", marker=mk, ms=MARKER_SIZE, markerfacecolor=c, zorder=4, clip_on=False,
+                rasterized=True, **MARKER_EDGE)
         handles.append(Line2D([], [], color=c, lw=LINE_W, marker=mk, ms=MARKER_SIZE * 0.85, markerfacecolor=c,
                               label=f"Mode {m}", **MARKER_EDGE))
-    ax.plot(te00_neff.index.to_numpy(), te00_neff.to_numpy(), zorder=5, **TE00_STYLE)
+    ax.plot(te00_neff.index.to_numpy(), te00_neff.to_numpy(), zorder=5, rasterized=True, **TE00_STYLE)
     handles.append(Line2D([], [], label="TE$_{00}$ (x-pol.)", **TE00_STYLE))
 
     ax.set_xlabel("Wavelength (nm)")
     ax.set_ylabel("Effective index, $n_{eff}$")
     ax.set_title(title, fontsize=22, pad=12)
-    if x_major is None:
-        x_major = nice_step(x.max() - x.min())
-    if x_minor is None:
-        x_minor = x_major / 2
-    x_pad = 0.5 * np.median(np.diff(x)) if x.size > 1 else 0.5 * x_minor
-    ax.set_xlim(x.min() - x_pad, x.max() + x_pad)
-    ax.xaxis.set_major_locator(MultipleLocator(x_major))
-    ax.xaxis.set_minor_locator(MultipleLocator(x_minor))
-    vals = np.concatenate([neff.values.ravel(), te00_neff.values])
-    ax.set_ylim(np.floor(np.nanmin(vals) / y_minor) * y_minor, np.ceil(np.nanmax(vals) / y_minor) * y_minor)
-    ax.yaxis.set_major_locator(MultipleLocator(y_major))
-    ax.yaxis.set_minor_locator(MultipleLocator(y_minor))
     ax.grid(True, which="major", color="0.88", lw=0.8, zorder=0)
     ax.set_axisbelow(True)
-    ax.legend(handles=handles, loc="upper left", bbox_to_anchor=(1.02, 1.0), borderaxespad=0.0,
-              handletextpad=0.4, borderpad=0.5)
+    leg = ax.legend(handles=handles, loc="upper right", ncol=LEGEND_NCOL, handletextpad=0.4, borderpad=0.5,
+                    columnspacing=1.0)
+    leg.set_zorder(10)                                 # above the data, which may run up to the frame
+
+    # Ticks edge to edge; if the legend (upper right, inside the axes) covers any data point, add one major
+    # y step of headroom at the top and redo the ticks, until it is clear
+    vals = np.concatenate([neff.values.ravel(), te00_neff.values])
+    y_lo, y_hi = np.nanmin(vals), np.nanmax(vals)
+    x_major = nice_step(x.max() - x.min()) if x_major is None else x_major
+    for _ in range(10):
+        x_major, y_major = ticks_edge_to_edge(ax, (x.min(), x.max()), (y_lo, y_hi), x_major, y_major)
+        if not legend_covers_data(ax, leg):
+            break
+        y_hi = ax.get_ylim()[1] + y_major
     # Which mode index the TE00 track picks at each wavelength (it changes across mode crossings)
     print(", ".join(f"{w:.0f} nm: {int(i) if np.isfinite(i) else 'none'}" for w, i in te00_idx.items()))
     return fig, ax
@@ -503,6 +588,11 @@ with mpl.rc_context(NATURE_RC):
     # Ticks auto-scale to the span: 800-2000 nm -> every 200 nm, 400-1000 nm -> every 100 nm.
     fig_FH, ax_FH = plot_neff_vs_wavelength(i_FH_all, "FH")
     fig_SH, ax_SH = plot_neff_vs_wavelength(i_SH_all, "SH")
+    # Every solved wavelength (400-2000 nm in 10 nm steps), not just the paired FH / SH points: wider figure,
+    # and y ticks every 0.1 (n_eff spans ~1 here)
+    fig_all, ax_all = plot_neff_vs_wavelength(np.arange(lam_all.size), "Full range", y_major=0.1)
+    for f_, name in ((fig_FH, "FH"), (fig_SH, "SH"), (fig_all, "full-range")):
+        save_fig(f_, f"neff-vs-wavelength_{name}")      # inside rc_context: keeps svg.fonttype = none
     show()
 
 #%% [markdown]
@@ -613,15 +703,10 @@ for lf, nf, ns, gf, dk, L in zip(lam_FH, neff_FH, neff_SH, ng_FH, delta_k, polin
 L_POL_CM = 0.4                                        # [cm]
 L_POL_M = L_POL_CM * 1e-2                             # [m]
 
-# NOTE - the factor of two for chi2_max comes from Boyd convention / description of the nonlinear susceptibility + contracted notation
-# chi2_max = chi2_shg(lam_FH, chi2_ref=2.0*24.0e-12, lam_FH_ref=1.55) * (2 / np.pi) * np.sin(np.pi * dc)
-# chi2_max = chi2_shg(lam_FH, chi2_ref=2.0*25.2e-12, lam_FH_ref=1.064)  * (2 / np.pi) * np.sin(np.pi * dc)
-# F_inhomo = 0.441    # add it in here (np.sqrt(F_inhomo)), just for the alpha_1, alpha_2 contour plots
-dc = 0.50                                             # poling duty cycle - ideal
-chi2_max = chi2_shg(lam_FH, chi2_ref=2.0 * 25.2e-12, lam_FH_ref=1.064) * (2 / np.pi) * 0.95 * 0.96 * 0.98  # * np.sqrt(F_inhomo)
+chi2_max = dev['chi2_max']
 
-alpha_1 = alpha_dB_per_cm_to_per_m(2.0)               # FH power loss [1/m]
-alpha_2 = alpha_dB_per_cm_to_per_m(6.0)               # SH power loss [1/m]
+alpha_1 = alpha_dB_per_cm_to_per_m(dev['alpha_1_dB_per_cm'])               # FH power loss [1/m]
+alpha_2 = alpha_dB_per_cm_to_per_m(dev['alpha_2_dB_per_cm'])               # SH power loss [1/m]
 
 print("d_33_max (pm/V):", np.round(chi2_max / 2 * 1e12, 8))
 print(f"alpha_1: {alpha_1:.1f} 1/m, alpha_2: {alpha_2:.1f} 1/m")
@@ -875,9 +960,7 @@ with mpl.rc_context(NATURE_RC):
     ax.yaxis.set_minor_locator(MultipleLocator(2))
     ax.tick_params(which="both", color="white")        # in-facing ticks stay visible on the dark end of viridis
 
-    if SAVE_FIGS:
-        fig.savefig(os.path.join(OUT_DIR, f"Praevium2799_{DEVICE}_MPBX_eta-lossy_vs_alpha_L{L_POL_CM:g}cm_"
-                                          f"{lam_FH[i_lam] * 1e3:.0f}nm.svg"))
+    save_fig(fig, f"eta-lossy_vs_alpha_L{L_POL_CM:g}cm_{lam_FH[i_lam] * 1e3:.0f}nm")
     show(fig)
 
 #%% [markdown]
@@ -910,9 +993,9 @@ fnames = sorted(f for f in os.listdir(data_dir) if f.endswith(".h5"))
 fname_metadata = pd.DataFrame([parse_fname(data_dir, f) for f in fnames])
 fname_metadata = fname_metadata.sort_values(by=["DevType", "DevNum", "WGWidth"], kind="stable")
 
-title_fs = 20
-label_fs = 20
-tick_fs = 20
+title_fs = 14
+label_fs = 14
+tick_fs = 12
 legend_fs = 12
 
 if data_dir == C_BAND_CW_SPECTRA_DIR:
@@ -1003,7 +1086,7 @@ for idx, row in fname_metadata.iterrows():
     sig_norm_to_tap_norm = (sig_norm_to_tap - np.min(sig_norm_to_tap)) / (np.max(sig_norm_to_tap) - np.min(sig_norm_to_tap))
 
     fig, ax = plt.subplots(1, 1, figsize=(14, 9))
-    ax.plot(wavs_truncated, sig_norm_to_tap_norm, color=SIG_COLOR, linewidth=1.0)
+    ax.plot(wavs_truncated, sig_norm_to_tap_norm, color=SIG_COLOR, linewidth=1.0, rasterized=True)
     ax.set_ylim(0, 1.0)
     ax.set_yticks(np.arange(0.0, 1.05, 0.1))
     ax.set_xlim(xmin_plot, xmax_plot)
@@ -1013,6 +1096,7 @@ for idx, row in fname_metadata.iterrows():
     ax.tick_params(axis="both", which="major", labelsize=tick_fs)
     fig.suptitle(f"Device: {row['DevType']}_{row['DevNum']}_WGWidth={row['WGWidth']}", fontsize=title_fs)
     plt.tight_layout()
+    save_fig(fig, "QPM-scan")
     show(fig)
     break
 assert scan_row is not None, f"no (unsaturated) scan of {device_of_interest} in {data_dir}"
@@ -1215,34 +1299,54 @@ if not LAM_DK_NM[0] <= res["lam_pk"] <= LAM_DK_NM[-1]:   # Delta k spline extrap
 print(f"eta_lossy ({lam_FH[i_eta] * 1e3:.0f} nm) = {eta_lossy_pct_W_cm2[i_eta]:.0f} %/W/cm^2 -> "
       f"predicted peak eta = {eta_pred_peak:.0f} %/W/cm^2")
 
+def set_wavelength_axis(ax):
+    """The device's SH-wavelength axis (DEVICES[...]['xaxis_nm']): limits exactly min..max, major ticks every step."""
+    xa = dev["xaxis_nm"]
+    ax.set_xlim(xa["min"], xa["max"])
+    ax.xaxis.set_major_locator(MultipleLocator(xa["step"]))
+
+
+lam_SH_nm = res["lam"] / 2.0   # both plots below are against the SH wavelength (the scan is in FH wavelength)
+
 # Measured order vs. the ideal uniform device with the SAME area (peak 1/F): same integral, different shape
 fig, ax = plt.subplots(figsize=(8, 6), tight_layout=True)
-ax.plot(res["lam"], res["sinc2"] / F_inhom, color="0.45", lw=1.5, ls="--", label=f"Ideal, same area (peak = 1/F = {1 / F_inhom:.2f})")
-ax.plot(res["lam"], res["y_norm"], color=SIG_COLOR, lw=1.5, label="Measured")
-ax.set_xlim(*INT_WINDOW_NM)
+ax.plot(lam_SH_nm, res["sinc2"] / F_inhom, color="0.45", lw=1.5, ls="--", rasterized=True,
+        label=f"Ideal, same area (peak = 1/F = {1 / F_inhom:.2f})")
+ax.plot(lam_SH_nm, res["y_norm"], color=SIG_COLOR, lw=1.5, rasterized=True, label="Measured")
+set_wavelength_axis(ax)
 ax.set_ylim(bottom=0)
-ax.set_xlabel("Wavelength (nm)", fontsize=label_fs)
+ax.set_xlabel("SH wavelength (nm)", fontsize=label_fs)
 ax.set_ylabel("($P_{SH}/P_{FUND}^{2})_{norm}$", fontsize=label_fs)
 ax.tick_params(axis="both", which="major", labelsize=tick_fs)
 ax.legend(fontsize=legend_fs, loc="upper right")
-if SAVE_FIGS:
-    fig.savefig(os.path.join(OUT_DIR, f"inhomogeneous-broadening_{device_of_interest}_MPBX.svg"), dpi=300)
+save_fig(fig, "inhomogeneous-broadening")
 show(fig)
 
 # Measured order vs. the ideal device, both on the eta axis (measured scaled to its measured peak efficiency)
+ETA_Y_STEP = 500   # eta-axis major step [%/W/cm^2]; the y-axis starts and ends on multiples of it
 if dev["eta_meas_peak"] is not None:
-    fig, ax = plt.subplots(figsize=(8, 6), tight_layout=True)
-    ax.plot(res["lam"], eta_lossy_pct_W_cm2[i_eta] * (res["sinc2"] / np.max(res["sinc2"])), color="0.45", lw=1.5,
-            ls="--", label="Adapted poling + improved facets")
-    ax.plot(res["lam"], dev["eta_meas_peak"] * res["y_norm"], color=SIG_COLOR, lw=1.5, label="Measured")
-    ax.set_xlim(*INT_WINDOW_NM)
-    ax.set_ylim(bottom=0)
-    ax.set_xlabel("Wavelength (nm)", fontsize=label_fs)
-    ax.set_ylabel(r"$\eta \  (\%/W/cm^2)$", fontsize=label_fs)
+    eta_ideal = eta_lossy_pct_W_cm2[i_eta] * (res["sinc2"] / np.max(res["sinc2"]))
+    eta_meas = dev["eta_meas_peak"] * res["y_norm"]
+    fig, ax = plt.subplots(figsize=(4, 4), tight_layout=True)
+    ax.plot(lam_SH_nm, eta_ideal, color="0.45", lw=1.5, ls="--", rasterized=True,
+            label="Adapted poling + improved facets")
+    ax.plot(lam_SH_nm, eta_meas, color=SIG_COLOR, lw=1.5, rasterized=True, label="Measured")
+    ax.set_box_aspect(1)                                                  # square plot area
+    set_wavelength_axis(ax)
+    in_win = (lam_SH_nm >= dev["xaxis_nm"]["min"]) & (lam_SH_nm <= dev["xaxis_nm"]["max"])   # visible part
+    if not in_win.any():
+        raise ValueError(f"{DEVICE}: xaxis_nm {dev['xaxis_nm']} (SH nm) does not overlap the scan window "
+                         f"{lam_SH_nm.min():.1f}-{lam_SH_nm.max():.1f} nm (SH)")
+    eta_vals = np.concatenate([eta_ideal[in_win], eta_meas[in_win]])
+    ax.set_ylim(0, np.ceil(np.nanmax(eta_vals) / ETA_Y_STEP) * ETA_Y_STEP)   # 0: clips the scan's small negative noise
+    ax.yaxis.set_major_locator(MultipleLocator(ETA_Y_STEP))
+    ax.grid(True, which="major")
+    ax.set_axisbelow(True)                                                # grid behind the curves
+    ax.set_xlabel("SH wavelength (nm)", fontsize=label_fs)
+    ax.set_ylabel(r"On-chip efficiency $\eta \ (\%/W/cm^2)$", fontsize=label_fs)
     ax.tick_params(axis="both", which="major", labelsize=tick_fs)
-    ax.legend(fontsize=legend_fs, loc="upper right")
-    if SAVE_FIGS:
-        fig.savefig(os.path.join(OUT_DIR, f"inhomogeneous-broadening_{device_of_interest}_MPBX_eta.svg"), dpi=300)
+    # ax.legend(fontsize=legend_fs, loc="upper right")
+    save_fig(fig, "inhomogeneous-broadening_eta")
     show(fig)
 
 #%% Summary table (and CSV)
@@ -1258,3 +1362,5 @@ print(f"\n{DEVICE}: F = {F_inhom:.3f}, peak at {res['lam_pk']:.2f} nm -> predict
       f"(eta_lossy {eta_lossy_pct_W_cm2[i_eta]:.0f} at {lam_FH[i_eta] * 1e3:.0f} nm)")
 if SAVE_FIGS:
     summary.to_csv(os.path.join(OUT_DIR, f"eta_table_{DEVICE}_MPBX.csv"), index=False)
+
+# %%
