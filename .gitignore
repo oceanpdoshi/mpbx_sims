@@ -1,7 +1,11 @@
-# Claude outputs
-local_mode_solve/results/
-chunked_sweep/results/
+# Local plotting results 
+local_mode_solve/dispersion_error_results/
+local_mode_solve/airclad_sim_results/
+local_mode_solve/eta_calc_results/
+local_mode_solve/sfg_tuning_results/
+
 # cluster run folders (chunked_sweep/supercloud/*.sh write to <repo>/outputs by default)
+chunked_sweep/results/
 outputs/
 
 # Byte-compiled / optimized / DLL files
