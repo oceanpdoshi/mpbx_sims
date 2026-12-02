@@ -1,3 +1,6 @@
+# MacOS
+.DS_Store
+
 # Local plotting results 
 local_mode_solve/dispersion_error_results/
 local_mode_solve/airclad_sim_results/
