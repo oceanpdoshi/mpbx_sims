@@ -7,6 +7,8 @@ local_mode_solve/airclad_sim_results/
 local_mode_solve/undercut_sim_results/
 local_mode_solve/eta_calc_results/
 local_mode_solve/sfg_tuning_results/
+local_mode_solve/sfg_2799_results/
+local_mode_solve/sfg_airclad_results/
 
 # cluster run folders (chunked_sweep/supercloud/*.sh write to <repo>/outputs by default)
 chunked_sweep/results/

@@ -11,8 +11,9 @@ Run it cell by cell (#%%) in VS Code / Spyder, or top to bottom: `python analyze
 
 Units: lengths in nm unless a name says _um; wavenumbers and Delta_k in rad/um; poling period in um.
 Convention (same as qpm_tools.py): Delta_k = k_SH - 2 k_FH, first-order QPM poling period Lambda = 2 pi / Delta_k.
-Helpers shared with analyze_undercut_sims.py (sweep loading, Delta_k, flat points, QPM transfer functions, plot
-formatting) live in analyze_sims_common.py.
+Helpers shared with analyze_undercut_sims.py and SFG_2799.py (sweep loading, Delta_k, flat points, QPM transfer
+functions, plot formatting) live in analyze_sims_common.py; the SFG ones (Delta_k = k_3 - k_2 - k_1, the 2D maps, their
+flat points and transfer functions, the SFG plots) in analyze_sfg_common.py.
 """
 #%% Imports and constants
 import glob
@@ -20,15 +21,11 @@ import importlib
 import os
 import sys
 
-import matplotlib.patheffects as patheffects
 import matplotlib.pyplot as plt
-import matplotlib.ticker as mticker
 import numpy as np
-from mpl_toolkits.axes_grid1 import make_axes_locatable
 import pandas as pd
-from scipy.ndimage import binary_dilation, binary_erosion, label
 
-# This script's folder, local_mode_solve/: it holds the helpers shared with analyze_undercut_sims.py and the outputs.
+# This script's folder, local_mode_solve/: it holds the helpers shared with the other analysis scripts and the outputs.
 # __file__ is undefined when the cells run in a Jupyter kernel: fall back to the working directory.
 HERE = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd()
 if os.path.basename(HERE) != "local_mode_solve" and os.path.isdir(os.path.join(HERE, "local_mode_solve")):
@@ -36,13 +33,14 @@ if os.path.basename(HERE) != "local_mode_solve" and os.path.isdir(os.path.join(H
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import analyze_sims_common
-importlib.reload(analyze_sims_common)  # re-running this cell picks up edits to the shared module
-from analyze_sims_common import (DPI, FH_REF_LINES_NM, FIGSIZE, LABEL_FS, LAM_FH_NM, MPBX_SIMS_DIR,
-                                 TICK_FS, TITLE_FS, ReciprocalLocator, build_geometry_table, delta_k_TE00,
-                                 dk_to_period, flat_points, fmt_3sig, nice_fh_step, plot_delta_k_curves,
-                                 plot_transfer_curves, qpm_transfer, read_modes, read_seams, read_tracks,
-                                 setup_wavelength_axes, sh_transfer, sweep_colors, te00_interpolants,
-                                 te_frac_nodes_min, within_solved, zoom_window)
+import analyze_sfg_common
+importlib.reload(analyze_sims_common)  # re-running this cell picks up edits to the shared modules
+importlib.reload(analyze_sfg_common)   # (after analyze_sims_common, which it imports)
+from analyze_sims_common import (DPI, LAM_FH_NM, MPBX_SIMS_DIR, build_geometry_table, delta_k_TE00, flat_points,
+                                 plot_delta_k_curves, plot_transfer_curves, qpm_transfer, read_modes, read_seams,
+                                 read_tracks, setup_wavelength_axes, sh_transfer, sweep_colors, zoom_window)
+from analyze_sfg_common import (FLAT2D_COLUMNS, delta_k_SFG, lam3_sfg, plot_sfg2d_map, plot_sfg2d_transfer,
+                                setup_sfg_axes, sfg2d_flat_points, sfg2d_maps, sfg2d_transfer)
 
 SAVE_FIGS = True    # True: write each figure as .svg into OUT_DIR
 SAVE_TABLES = False  # True: write the geometry, Delta_k, flat-point and SH-transfer device tables as .csv into OUT_DIR
@@ -352,20 +350,8 @@ if LAMBDA_1_SFG[1] - LAMBDA_1_SFG[0] < 2 * SFG_STEP_NM:
     raise ValueError(f"LAMBDA_1_SFG = {LAMBDA_1_SFG} nm: the range must be at least {2 * SFG_STEP_NM:g} nm wide")
 LAM1_SFG_NM = np.linspace(LAMBDA_1_SFG[0], LAMBDA_1_SFG[1],
                           int(round((LAMBDA_1_SFG[1] - LAMBDA_1_SFG[0]) / SFG_STEP_NM)) + 1)
-
-
-def lam3_sfg(lam1_nm, lam2_nm=None):
-    """SFG output wavelength lambda_3 = 1 / (1/lambda_1 + 1/lambda_2) [nm]; lambda_2 defaults to LAMBDA_2_SFG."""
-    lam2 = LAMBDA_2_SFG if lam2_nm is None else lam2_nm
-    with np.errstate(divide="ignore", invalid="ignore"):
-        return 1 / (1 / np.asarray(lam1_nm, dtype=float) + 1 / lam2)
-
-
-def lam1_sfg(lam3_nm, lam2_nm=None):
-    """Inverse of lam3_sfg: lambda_1 = 1 / (1/lambda_3 - 1/lambda_2) [nm]; lambda_2 defaults to LAMBDA_2_SFG."""
-    lam2 = LAMBDA_2_SFG if lam2_nm is None else lam2_nm
-    with np.errstate(divide="ignore", invalid="ignore"):
-        return 1 / (1 / np.asarray(lam3_nm, dtype=float) - 1 / lam2)
+# lam3_sfg(lambda_1, lambda_2): the SFG output wavelength; delta_k_SFG(te00, lambda_1 grid, lambda_2): Delta_k with
+# lambda_2 fixed (Hermite n_eff interpolation as delta_k_TE00): analyze_sfg_common.py
 
 
 def _sfg_settings():
@@ -379,57 +365,6 @@ def _check_sfg_settings(computed, now, rerun):
         raise RuntimeError(f"SFG constants changed since the SFG data were computed: re-run {rerun} first")
 
 
-def delta_k_SFG(te00, lam1_nm, lam2_nm):
-    """
-    TE00(lambda_1) + TE00(lambda_2) -> TE00(lambda_3) sum-frequency generation, 1/lambda_3 = 1/lambda_1 + 1/lambda_2:
-        Delta_k = k_3 - k_2 - k_1 = 2 pi (n_3 / lambda_3 - n_2 / lambda_2 - n_1 / lambda_1)   [rad/um]
-    on the lambda_1 grid lam1_nm, for a fixed lambda_2 = lam2_nm, with the same n_eff interpolation as delta_k_TE00.
-    Slope (lambda_2 fixed, dlambda_3/dlambda_1 = (lambda_3/lambda_1)^2):
-        dDelta_k/dlambda_1 = 2 pi (n_g1 - n_g3) / lambda_1^2   [rad/um per nm of lambda_1]
-    zero where the lambda_1 and lambda_3 group velocities match. Here n_g = n_eff - lambda dn_eff/dlambda of the
-    interpolated n_eff (equal to the solver's n_g at solved wavelengths), so the slope is the exact derivative of this
-    Delta_k, also next to TE/TM anticrossings, where a separately interpolated solver n_g can miss under-resolved
-    features (SFG uses the slope only for the transfer-function grid, not for flat points).
-    NaN where any of the three wavelengths is outside the solved TE00 branch (e.g. TE00 cut off at lambda_2).
-    With lambda_1 = lambda_2 its Delta_k reduces to delta_k_TE00 (SHG).
-    """
-    sfg = sfg_arrays(te00_interpolants(te00), lam1_nm, float(lam2_nm))
-    sfg.pop("dDk_dlam2_rad_per_um_per_nm")
-    return pd.DataFrame(sfg)
-
-
-def sfg_arrays(interps, lam1_nm, lam2_nm):
-    """
-    The quantities of delta_k_SFG as a dict of arrays, for lambda_1 and lambda_2 of any broadcastable shapes (e.g. a 2D
-    (lambda_1, lambda_2) grid). interps: te00_interpolants(te00). Also has the slope at fixed lambda_1,
-        dDelta_k/dlambda_2 = 2 pi (n_g2 - n_g3) / lambda_2^2   [rad/um per nm of lambda_2]   (dDk_dlam2_rad_per_um_per_nm)
-    """
-    lam_s, neff, _, te_frac_lin = interps
-    lam1, lam2 = (np.array(a) for a in np.broadcast_arrays(np.asarray(lam1_nm, dtype=float),
-                                                           np.asarray(lam2_nm, dtype=float)))
-    with np.errstate(divide="ignore", invalid="ignore"):
-        lam3 = 1 / (1 / lam1 + 1 / lam2)
-    ok = within_solved(lam1, lam_s) & within_solved(lam2, lam_s) & within_solved(lam3, lam_s)
-    on_branch = lambda spline, lam: np.where(ok, spline(lam), np.nan)
-
-    n1, n2, n3 = on_branch(neff, lam1), on_branch(neff, lam2), on_branch(neff, lam3)
-    k = lambda n, lam: 2 * np.pi * n / (lam / 1000)  # [rad/um]
-    delta_k = k(n3, lam3) - k(n2, lam2) - k(n1, lam1)
-
-    dneff = neff.derivative()
-    group_index = lambda lam: neff(lam) - lam * dneff(lam)  # of the interpolated n_eff
-    ng1, ng2, ng3 = on_branch(group_index, lam1), on_branch(group_index, lam2), on_branch(group_index, lam3)
-    slope1 = 2 * np.pi * (ng1 - ng3) / (lam1 / 1000) ** 2 / 1000  # [rad/um per nm]
-    slope2 = 2 * np.pi * (ng2 - ng3) / (lam2 / 1000) ** 2 / 1000
-    with np.errstate(divide="ignore", invalid="ignore"):
-        period_um = 2 * np.pi / delta_k
-    return {"lam1_nm": lam1, "lam2_nm": lam2, "lam3_nm": lam3, "neff_1": n1, "neff_2": n2, "neff_3": n3,
-            "ng_1": ng1, "ng_2": ng2, "ng_3": ng3, "te_frac_1": on_branch(te_frac_lin, lam1),
-            "te_frac_2": on_branch(te_frac_lin, lam2), "te_frac_3": on_branch(te_frac_lin, lam3),
-            "delta_k_rad_per_um": delta_k, "period_um": period_um, "dDk_dlam1_rad_per_um_per_nm": slope1,
-            "dDk_dlam2_rad_per_um_per_nm": slope2}
-
-
 # One row per (t_LN, W_wg, lambda_1); NaN rows (TE00 cut off at lambda_1, 2 or 3) are kept so plotted lines break
 DK_SFG = pd.concat([delta_k_SFG(load_tracks(t, W, "TE00"), LAM1_SFG_NM, LAMBDA_2_SFG).assign(t_LN_nm=t, W_wg_nm=W)
                     for t, W in GEOMS.index], ignore_index=True)
@@ -441,8 +376,8 @@ SFG_DESIGN = pd.concat([delta_k_SFG(load_tracks(t, W, "TE00"), [LAMBDA_1_QPM_SFG
 valid_sfg = DK_SFG.dropna(subset=["delta_k_rad_per_um"])
 no_sfg = sorted(set(GEOMS.index) - set(zip(valid_sfg["t_LN_nm"], valid_sfg["W_wg_nm"])))
 print(f"SFG: lambda_2 = {LAMBDA_2_SFG:g} nm, lambda_1 = {LAMBDA_1_SFG[0]:g}-{LAMBDA_1_SFG[1]:g} nm -> lambda_3 = "
-      f"{lam3_sfg(LAMBDA_1_SFG[0]):.1f}-{lam3_sfg(LAMBDA_1_SFG[1]):.1f} nm; QPM design lambda_1 = {LAMBDA_1_QPM_SFG:g} nm "
-      f"(lambda_3 = {lam3_sfg(LAMBDA_1_QPM_SFG):.1f} nm)")
+      f"{lam3_sfg(LAMBDA_1_SFG[0], LAMBDA_2_SFG):.1f}-{lam3_sfg(LAMBDA_1_SFG[1], LAMBDA_2_SFG):.1f} nm; QPM design "
+      f"lambda_1 = {LAMBDA_1_QPM_SFG:g} nm (lambda_3 = {lam3_sfg(LAMBDA_1_QPM_SFG, LAMBDA_2_SFG):.1f} nm)")
 print(f"{len(GEOMS) - len(no_sfg)} geometries with a guided TE00 at all three wavelengths (for at least part of the "
       f"lambda_1 range); none for {no_sfg}")
 if len(valid_sfg):
@@ -456,34 +391,12 @@ SFG_SETTINGS = _sfg_settings()  # the constants DK_SFG / SFG_DESIGN were compute
 
 
 #%% 8. Plot SFG Delta_k vs. lambda_1: one figure per t_LN, one curve per W_wg
-def setup_sfg_axes(ax, xlim=None, step=None, lam2=None, xlabel=None):
+def setup_lam1_axes(ax, xlim=None, step=None):
     """
-    lambda_1 x-axis (default: LAMBDA_1_SFG, round ticks of 1/2/5 x 10^n nm) with the SFG output wavelength lambda_3 twin
-    axis on top. lambda_3 is not proportional to lambda_1, so its ticks are placed exactly above the lambda_1 ticks and
-    labelled with their lambda_3 values (decimals to resolve the step); the major grid; and the reference lines.
-    lam2: the fixed partner wavelength [nm] (default LAMBDA_2_SFG); xlabel: x-axis label (default lambda_1).
+    lambda_1 x-axis (default: LAMBDA_1_SFG, round ticks of 1/2/5 x 10^n nm, or every step nm) with the SFG output
+    wavelength lambda_3 twin axis on top for lambda_2 = LAMBDA_2_SFG (setup_sfg_axes, analyze_sfg_common.py).
     """
-    lo, hi = LAMBDA_1_SFG if xlim is None else xlim
-    step = nice_fh_step(hi - lo) if step is None else step
-    for lam in FH_REF_LINES_NM:
-        ax.axvline(lam, color="k", ls="--", lw=1, alpha=0.5)
-    ax.set_xlim(lo, hi)
-    ticks = step * np.arange(np.ceil(lo / step - 1e-9), np.floor(hi / step + 1e-9) + 1)
-    ax.set_xticks(ticks)
-    ax.xaxis.set_major_formatter(mticker.FuncFormatter(lambda v, _: f"{round(v, 6):.10g}"))
-    ax.set_xlabel(r"$\lambda_1$ wavelength (nm)" if xlabel is None else xlabel, fontsize=LABEL_FS)
-    ax.tick_params(labelsize=TICK_FS)
-    ax.grid(True, which="major", axis="both", color="k", alpha=0.5)
-
-    lam2 = float(LAMBDA_2_SFG if lam2 is None else lam2)  # fixed now, so an open figure keeps its lambda_3 axis
-    ax_3 = ax.secondary_xaxis("top", functions=(lambda x: lam3_sfg(x, lam2), lambda x: lam1_sfg(x, lam2)))
-    step_3 = step * (lam3_sfg((lo + hi) / 2, lam2) / ((lo + hi) / 2)) ** 2  # ~ lambda_3 spacing of the ticks
-    decimals = max(1, int(np.ceil(-np.log10(step_3))) + 1)
-    ax_3.set_xticks(lam3_sfg(ticks, lam2))
-    ax_3.xaxis.set_major_formatter(mticker.FuncFormatter(lambda v, _: f"{v:.{decimals}f}"))
-    ax_3.set_xlabel(r"SFG wavelength $\lambda_3$ (nm)", fontsize=LABEL_FS)
-    ax_3.tick_params(labelsize=TICK_FS)
-    return ax_3
+    return setup_sfg_axes(ax, LAMBDA_1_SFG if xlim is None else xlim, LAMBDA_2_SFG, step)
 
 
 def sfg_title(t_LN_nm, W_wg_nm=None, transfer=False):
@@ -503,7 +416,7 @@ for t_LN, dk_t in DK_SFG.groupby("t_LN_nm"):
     if dk_t["delta_k_rad_per_um"].isna().all():
         continue
     design_t = SFG_DESIGN[(SFG_DESIGN["t_LN_nm"] == t_LN)].dropna(subset=["delta_k_rad_per_um"])
-    fig, ax = plot_delta_k(dk_t, design_t, t_LN, x_col="lam1_nm", setup_axes=setup_sfg_axes, title=sfg_title(t_LN))
+    fig, ax = plot_delta_k(dk_t, design_t, t_LN, x_col="lam1_nm", setup_axes=setup_lam1_axes, title=sfg_title(t_LN))
     SFG_FIGS[t_LN] = fig
     if SAVE_FIGS:
         os.makedirs(OUT_DIR, exist_ok=True)
@@ -530,10 +443,11 @@ def sfg_transfer(te00, dk_geom, design_pt, L_um):
     lam, dk_qpm, transfer, q = qpm_transfer(
         lambda lam: delta_k_SFG(te00, lam, LAMBDA_2_SFG)["delta_k_rad_per_um"].to_numpy(),
         lam_c, dk_c, rate_x, lam0, dk0, L_um)
-    curve = pd.DataFrame({"lam1_nm": lam, "lam3_nm": lam3_sfg(lam), "dk_qpm_rad_per_um": dk_qpm, "transfer": transfer})
-    info = {"lam0_lam1_nm": lam0, "lam0_lam3_nm": float(lam3_sfg(lam0)), "delta_k0_rad_per_um": dk0,
+    curve = pd.DataFrame({"lam1_nm": lam, "lam3_nm": lam3_sfg(lam, LAMBDA_2_SFG), "dk_qpm_rad_per_um": dk_qpm,
+                          "transfer": transfer})
+    info = {"lam0_lam1_nm": lam0, "lam0_lam3_nm": float(lam3_sfg(lam0, LAMBDA_2_SFG)), "delta_k0_rad_per_um": dk0,
             "period_um": design_pt["period_um"], "fwhm_lam1_nm": q["fwhm_nm"],
-            "fwhm_lam3_nm": float(lam3_sfg(q["lobe_hi_nm"]) - lam3_sfg(q["lobe_lo_nm"])),
+            "fwhm_lam3_nm": float(lam3_sfg(q["lobe_hi_nm"], LAMBDA_2_SFG) - lam3_sfg(q["lobe_lo_nm"], LAMBDA_2_SFG)),
             "lobe_lo_lam1_nm": q["lobe_lo_nm"], "lobe_hi_lam1_nm": q["lobe_hi_nm"], "fine_step_nm": q["fine_step_nm"],
             "samples_per_fwhm": q["samples_per_fwhm"], "n_lobes_above_half": q["n_lobes_above_half"],
             "te_frac_min_design": float(min(design_pt["te_frac_1"], design_pt["te_frac_2"], design_pt["te_frac_3"]))}
@@ -590,7 +504,7 @@ if _flat_in_window:
 
 def plot_sfg_transfer(dev_t, curves_t, t_LN_nm, W_wg_nm=None, xlim=None):
     """SFG transfer functions vs. lambda_1 (lambda_3 on top) of some SFG_DEVICES rows; like plot_sh_transfer."""
-    return plot_transfer(dev_t, curves_t, "lam1_nm", setup_sfg_axes, LAMBDA_1_SFG,
+    return plot_transfer(dev_t, curves_t, "lam1_nm", setup_lam1_axes, LAMBDA_1_SFG,
                          r"SFG transfer function $\mathrm{sinc}^2(\Delta k_{QPM} L_{pol}/2)$",
                          sfg_title(t_LN_nm, W_wg_nm, transfer=True),
                          fwhm_col=None if W_wg_nm is None else "fwhm_lam1_nm", fwhm_label=r"$\lambda_1$", xlim=xlim)
@@ -659,208 +573,8 @@ LAM2D_NM = np.arange(LAM_SOLVED_NM[0], LAM_SOLVED_NM[1] + SFG2D_STEP_NM / 2, SFG
 SFG2D_DIR = os.path.join(OUT_DIR, "sfg2d_TE00")  # one tLN<t>nm/W<W>nm subfolder per geometry
 FLAT2D_MERGE_NM = 20  # flat cells closer than this belong to one flat region (broad valleys come out fragmented)
 FLAT2D_GRAD_TOL = 1e-7  # [rad/um per nm] a refined point counts as stationary only if |grad Delta_k| < this
-FLAT2D_COLUMNS = ["lam1_nm", "lam2_nm", "lam3_nm", "delta_k_rad_per_um", "period_um", "grad_rad_per_um_per_nm",
-                  "d2Dk_dlam2_2_rad_per_um_per_nm2", "te_frac_min", "region_extent_nm", "best"]
-
-
-def ng_gap_nodes(te00, lam_nm):
-    """
-    How badly the solver interval [lam_i, lam_i+1] around lam_nm is resolved: |n_g of the n_eff chord - the mean solver
-    n_g of its two ends|, with chord n_g = mean n_eff - lam_mid (n_i+1 - n_i) / (lam_i+1 - lam_i). Smooth intervals give
-    ~1e-3; an under-resolved TE/TM anticrossing inside the interval gives several 1e-2, even when te_frac at both ends
-    still looks fine (e.g. t_LN = 500 nm, W = 1800 nm at 920-940 nm: 0.046 with te_frac 0.91).
-    """
-    lam_s, n, ng = te00["lam_nm"].to_numpy(float), te00["neff"].to_numpy(), te00["ng"].to_numpy()
-    i = np.clip(np.searchsorted(lam_s, np.asarray(lam_nm, dtype=float), side="right") - 1, 0, len(lam_s) - 2)
-    chord_ng = (n[i] + n[i + 1]) / 2 - (lam_s[i] + lam_s[i + 1]) / 2 * (n[i + 1] - n[i]) / (lam_s[i + 1] - lam_s[i])
-    return np.abs(chord_ng - (ng[i] + ng[i + 1]) / 2)
-
-
-def sfg2d_reliable(te00, lam1_nm, lam2_nm, lam3_nm):
-    """
-    True where the interpolated TE00 data are trustworthy at all three SFG waves: te_frac_nodes_min >= SFG2D_TE_FRAC_MIN
-    (no TE/TM anticrossing at the bracketing solved points) and ng_gap_nodes <= SFG2D_NG_GAP_MAX (no under-resolved
-    feature inside the solver interval).
-    """
-    ok = np.ones(np.broadcast(lam1_nm, lam2_nm, lam3_nm).shape, bool)
-    for lam in (lam1_nm, lam2_nm, lam3_nm):
-        ok &= (te_frac_nodes_min(te00, lam) >= SFG2D_TE_FRAC_MIN) & (ng_gap_nodes(te00, lam) <= SFG2D_NG_GAP_MAX)
-    return ok
-
-
-def sfg2d_maps(te00):
-    """
-    Delta_k(lambda_1, lambda_2) of one geometry (its TE00 track) on the LAM2D_NM x LAM2D_NM grid, rows = lambda_2 and
-    columns = lambda_1, with 1/lambda_3 = 1/lambda_1 + 1/lambda_2: the sfg_arrays dict of 2D arrays. NaN where lambda_1,
-    lambda_2 or lambda_3 is outside the solved 400-2000 nm or TE00 is cut off; lambda_3 >= 400 nm removes the
-    short-wavelength corner (1/lambda_1 + 1/lambda_2 <= 1/400 nm). Delta_k(lambda_1, lambda_2) = Delta_k(lambda_2, lambda_1).
-    """
-    L1, L2 = np.meshgrid(LAM2D_NM, LAM2D_NM)
-    return sfg_arrays(te00_interpolants(te00), L1, L2)
-
-
-def _sign_change_cells(A):
-    """True for the grid cells (2 x 2 corner groups) over which A changes sign, with all four corners finite."""
-    q = np.stack([A[:-1, :-1], A[1:, :-1], A[:-1, 1:], A[1:, 1:]])
-    with np.errstate(invalid="ignore"):
-        return np.all(np.isfinite(q), axis=0) & (q.min(axis=0) < 0) & (q.max(axis=0) > 0)
-
-
-def sfg2d_flat_points(te00, maps):
-    """
-    2D flat points of one geometry's Delta_k(lambda_1, lambda_2) map (sfg2d_maps): stationary points, grad Delta_k = 0,
-    i.e. n_g1 = n_g2 = n_g3 (all three waves group-velocity matched), where Delta_k is flat in every direction.
-    Found as grid cells where both dDelta_k/dlambda_1 and dDelta_k/dlambda_2 change sign. Such cells closer than
-    FLAT2D_MERGE_NM form one flat region (regions can be extended: e.g. a valley along the anti-diagonal through an SHG
-    flat point when the group index is nearly constant, which the sign changes only catch in fragments). Each region's
-    cells are tried from the flattest down, refining |grad Delta_k| on nested local grids (+-1 step, then step/20,
-    then step/400); the first that reaches a true stationary point (|grad| < FLAT2D_GRAD_TOL) represents the region.
-    Regions with none are dropped (listed in the result's attrs["dropped"]). region_extent_nm = the size of the region.
-    Edge care: every cell corner must be at least SFG2D_EDGE_MARGIN_NM from any invalid point (the 400 / 2000 nm limits,
-    lambda_3 = 400 nm, the TE00 cutoff), and the data must be reliable at all three waves (sfg2d_reliable: no TE/TM
-    anticrossing at the bracketing solved points, no under-resolved feature inside the solver interval), since both
-    make spurious sign changes. Delta_k is symmetric, so points are stored with lambda_1 <= lambda_2 (lambda_1 = the
-    shorter wavelength, fixed in section 12); mirror duplicates merge. best: the smallest |d^2 Delta_k / dlambda_2^2|,
-    i.e. the flattest when the longer wavelength is tuned (SHG rule: smallest curvature).
-    Returns a DataFrame with FLAT2D_COLUMNS (empty if the geometry has no 2D flat point).
-    """
-    interps = te00_interpolants(te00)
-    dk, g1, g2 = maps["delta_k_rad_per_um"], maps["dDk_dlam1_rad_per_um_per_nm"], maps["dDk_dlam2_rad_per_um_per_nm"]
-    L1, L2, L3 = maps["lam1_nm"], maps["lam2_nm"], maps["lam3_nm"]
-    margin = int(np.ceil(SFG2D_EDGE_MARGIN_NM / SFG2D_STEP_NM))
-    inner = np.isfinite(dk)
-    if margin:
-        inner = binary_erosion(inner, structure=np.ones((3, 3), bool), iterations=margin, border_value=0)
-    good = inner & sfg2d_reliable(te00, L1, L2, L3)
-    corners = good[:-1, :-1] & good[1:, :-1] & good[:-1, 1:] & good[1:, 1:]
-    cand = _sign_change_cells(g1) & _sign_change_cells(g2) & corners & (L2[:-1, :-1] + SFG2D_STEP_NM >= L1[:-1, :-1])
-
-    grad_of = lambda s: np.hypot(s["dDk_dlam1_rad_per_um_per_nm"], s["dDk_dlam2_rad_per_um_per_nm"])
-    grad_grid = np.hypot(g1, g2)
-    grad_cell = (grad_grid[:-1, :-1] + grad_grid[1:, :-1] + grad_grid[:-1, 1:] + grad_grid[1:, 1:]) / 4
-    reach = int(np.ceil(FLAT2D_MERGE_NM / 2 / SFG2D_STEP_NM))  # dilate by half the merge distance: fragments join
-    joined = binary_dilation(cand, structure=np.ones((3, 3), bool), iterations=reach) if reach else cand
-    regions, n_regions = label(joined, structure=np.ones((3, 3), bool))
-
-    def refine(i, j):
-        """Minimize |grad Delta_k| around cell (i, j) on nested 41 x 41 grids; returns (|grad|, lambda_1, lambda_2)."""
-        lam1, lam2, grad = L1[i, j] + SFG2D_STEP_NM / 2, L2[i, j] + SFG2D_STEP_NM / 2, np.inf  # cell center
-        for half in (SFG2D_STEP_NM, SFG2D_STEP_NM / 20, SFG2D_STEP_NM / 400):
-            a1, a2 = np.meshgrid(np.linspace(lam1 - half, lam1 + half, 41), np.linspace(lam2 - half, lam2 + half, 41))
-            grad_local = grad_of(sfg_arrays(interps, a1, a2))
-            if np.isnan(grad_local).all():
-                break
-            k = np.nanargmin(grad_local)
-            lam1, lam2, grad = a1.flat[k], a2.flat[k], float(grad_local.flat[k])
-        return grad, lam1, lam2
-
-    pts, dropped = [], []
-    for r in range(1, n_regions + 1):
-        cells = np.argwhere(cand & (regions == r))
-        extent = float(np.hypot(*(np.ptp(cells, axis=0) + 1)) * SFG2D_STEP_NM)
-        best_try = (np.inf, np.nan, np.nan)
-        for i, j in cells[np.argsort(grad_cell[tuple(cells.T)])]:  # flattest cell first
-            best_try = min(best_try, refine(i, j))
-            if best_try[0] < FLAT2D_GRAD_TOL:
-                break
-        grad, lam1, lam2 = best_try
-        if grad < FLAT2D_GRAD_TOL and sfg2d_reliable(te00, lam1, lam2, lam3_sfg(lam1, lam2)):
-            pts.append((grad, min(lam1, lam2), max(lam1, lam2), extent))
-        else:  # sign changes without a common zero (|grad| never vanishes): not a flat point
-            dropped.append((round(min(lam1, lam2), 1), round(max(lam1, lam2), 1)))
-    kept = []
-    for p in sorted(pts):  # mirror images / near-duplicates (within 2 grid steps) merge, keeping the smallest |grad|
-        if all(np.hypot(p[1] - q[1], p[2] - q[2]) > 2 * SFG2D_STEP_NM for q in kept):
-            kept.append(p)
-    if not kept:
-        flat = pd.DataFrame(columns=FLAT2D_COLUMNS)
-        flat.attrs["dropped"] = dropped
-        return flat
-    lam1, lam2 = np.array([p[1] for p in kept]), np.array([p[2] for p in kept])
-    s = sfg_arrays(interps, lam1, lam2)
-    h = 0.05  # [nm] finite-difference step for the curvature along the tuned (longer) wavelength
-    curv = (sfg_arrays(interps, lam1, lam2 + h)["dDk_dlam2_rad_per_um_per_nm"]
-            - sfg_arrays(interps, lam1, lam2 - h)["dDk_dlam2_rad_per_um_per_nm"]) / (2 * h)
-    te_min = np.minimum(np.minimum(te_frac_nodes_min(te00, lam1), te_frac_nodes_min(te00, lam2)),
-                        te_frac_nodes_min(te00, s["lam3_nm"]))
-    flat = pd.DataFrame({"lam1_nm": lam1, "lam2_nm": lam2, "lam3_nm": s["lam3_nm"], "delta_k_rad_per_um": s["delta_k_rad_per_um"],
-                         "period_um": s["period_um"], "grad_rad_per_um_per_nm": grad_of(s),
-                         "d2Dk_dlam2_2_rad_per_um_per_nm2": curv, "te_frac_min": te_min,
-                         "region_extent_nm": [p[3] for p in kept]}).sort_values("lam1_nm").reset_index(drop=True)
-    flat["best"] = np.arange(len(flat)) == np.argmin(np.abs(flat["d2Dk_dlam2_2_rad_per_um_per_nm2"]))
-    flat = flat[FLAT2D_COLUMNS]
-    flat.attrs["dropped"] = dropped
-    return flat
-
-
-def plot_sfg2d_map(maps, flat, t_LN_nm, W_wg_nm):
-    """
-    Delta_k(lambda_1, lambda_2) map of one geometry: inferno, color range clipped to the 2nd-98th percentile (colorbar
-    arrows), poling-period twin axis on the colorbar, white contours at its round poling periods (each contour = every
-    (lambda_1, lambda_2) pair that period phase-matches), the lambda_1 = lambda_2 (SHG) diagonal, and the 2D flat
-    points (both mirror images; black = best). Grey: lambda_3 < 400 nm or TE00 cut off.
-    """
-    fig, ax = plt.subplots(figsize=FIGSIZE, tight_layout=True)
-    dk = maps["delta_k_rad_per_um"]
-    vmin, vmax = np.nanpercentile(dk, [2, 98])
-    cmap = plt.get_cmap("inferno").with_extremes(bad="0.85")  # invalid region: light grey
-    half = SFG2D_STEP_NM / 2
-    extent = (LAM2D_NM[0] - half, LAM2D_NM[-1] + half, LAM2D_NM[0] - half, LAM2D_NM[-1] + half)
-    im = ax.imshow(np.ma.masked_invalid(dk.astype(np.float32)), origin="lower", extent=extent, cmap=cmap, vmin=vmin,
-                   vmax=vmax, interpolation="nearest", rasterized=True)  # float32: an open map keeps ~4x less memory
-
-    levels = np.sort(2 * np.pi / ReciprocalLocator(dk_to_period).tick_values(2 * np.pi / vmax, 2 * np.pi / vmin))
-    levels = levels[(levels > vmin) & (levels < vmax)]
-    if levels.size:
-        cs = ax.contour(LAM2D_NM[::2], LAM2D_NM[::2], dk[::2, ::2], levels=levels, colors="w", linewidths=0.8, alpha=0.8)
-        # one label per contour, at its point farthest from the frame, with a dark halo (readable on yellow and grey)
-        manual = []
-        for segs in cs.allsegs:
-            pts = np.concatenate(segs) if len(segs) else np.empty((0, 2))
-            if len(pts):
-                to_frame = np.min(np.abs(np.c_[pts - [extent[0], extent[2]], [extent[1], extent[3]] - pts]), axis=1)
-                manual.append(pts[np.argmax(to_frame)])
-        for txt in ax.clabel(cs, fmt={lv: f"{2 * np.pi / lv:g} µm" for lv in cs.levels}, fontsize=TICK_FS, manual=manual):
-            txt.set_path_effects([patheffects.withStroke(linewidth=2.5, foreground="k")])
-    ax.plot(extent[:2], extent[2:], ls=":", color="w", lw=1, alpha=0.8)  # lambda_1 = lambda_2: SHG
-    for best, color in ((False, "red"), (True, "black")):
-        f = flat[flat["best"] == best]
-        if f.empty:
-            continue
-        ax.plot(np.r_[f["lam1_nm"], f["lam2_nm"]], np.r_[f["lam2_nm"], f["lam1_nm"]], ls="none", marker="x", ms=10,
-                mew=2.5, color=color, zorder=4, clip_on=False,  # an X near the 2000 nm frame stays whole
-                path_effects=[patheffects.Stroke(linewidth=5, foreground="w"), patheffects.Normal()])
-
-    ticks = np.arange(LAM2D_NM[0], LAM2D_NM[-1] + 1, 200)
-    ax.set_xlim(extent[:2])
-    ax.set_ylim(extent[2:])
-    ax.set_xticks(ticks)
-    ax.set_yticks(ticks)
-    ax.set_aspect("equal")
-    ax.set_xlabel(r"$\lambda_1$ (nm)", fontsize=LABEL_FS)
-    ax.set_ylabel(r"$\lambda_2$ (nm)", fontsize=LABEL_FS)
-    ax.tick_params(labelsize=TICK_FS)
-    ax.grid(True, which="major", axis="both", color="k", alpha=0.5)
-    n = len(flat)
-    ax.set_title(rf"$t_{{LN}}$ = {t_LN_nm} nm, $W_{{wg}}$ = {W_wg_nm} nm, airclad: SFG $\Delta k(\lambda_1, \lambda_2)$, "
-                 rf"$1/\lambda_3 = 1/\lambda_1 + 1/\lambda_2$" + "\n"
-                 + (f"{n} 2D flat point{'s' if n > 1 else ''} (X, black = best)" if n else "no 2D flat point")
-                 + r"; grey: $\lambda_3$ < 400 nm or TE00 cut off; dotted: $\lambda_1 = \lambda_2$ (SHG)",
-                 fontsize=TITLE_FS, pad=12)
-
-    # Colorbar right next to the (equal-aspect) map; the pad leaves room for its left-side Delta_k ticks and label
-    cax = make_axes_locatable(ax).append_axes("right", size="4%", pad=1.1)
-    cbar = fig.colorbar(im, cax=cax, extend="both")
-    cbar.ax.yaxis.set_ticks_position("left")
-    cbar.ax.yaxis.set_label_position("left")
-    cbar.set_label(r"$\Delta k$ (rad/µm)", fontsize=LABEL_FS)
-    cbar.ax.tick_params(labelsize=TICK_FS)
-    ax_pp = cbar.ax.secondary_yaxis("right", functions=(dk_to_period, dk_to_period))
-    ax_pp.yaxis.set_major_locator(ReciprocalLocator(dk_to_period))
-    ax_pp.yaxis.set_major_formatter(mticker.FuncFormatter(lambda v, _: f"{v:g}"))
-    ax_pp.set_ylabel(r"Poling period $\Lambda = 2\pi/\Delta k$ (µm)", fontsize=LABEL_FS)
-    ax_pp.tick_params(labelsize=TICK_FS)
-    return fig, ax
+# The maps (sfg2d_maps), their 2D flat points (sfg2d_flat_points: grad Delta_k = 0, with the edge / anticrossing care
+# set by the SFG2D_* constants above) and the map plot (plot_sfg2d_map) are in analyze_sfg_common.py
 
 
 def sfg2d_geometry_dir(t_LN_nm, W_wg_nm):
@@ -874,12 +588,13 @@ SFG2D_MAP_FIGS = {}
 flat2d_rows, flat2d_dropped = [], []
 for t_LN, W in GEOMS.index:
     te00 = load_tracks(t_LN, W, "TE00")
-    maps2d = sfg2d_maps(te00)
-    flat2d = sfg2d_flat_points(te00, maps2d)
+    maps2d = sfg2d_maps(te00, LAM2D_NM)
+    flat2d = sfg2d_flat_points(te00, maps2d, SFG2D_EDGE_MARGIN_NM, SFG2D_TE_FRAC_MIN, SFG2D_NG_GAP_MAX,
+                               FLAT2D_MERGE_NM, FLAT2D_GRAD_TOL)
     flat2d_dropped += [(t_LN, W, *p) for p in flat2d.attrs.get("dropped", [])]
     flat2d_rows.append(flat2d.assign(t_LN_nm=t_LN, W_wg_nm=W))
     if SAVE_FIGS or SHOW_INDIVIDUAL_FIGS:
-        fig, ax = plot_sfg2d_map(maps2d, flat2d, t_LN, W)
+        fig, ax = plot_sfg2d_map(maps2d, flat2d, rf"$t_{{LN}}$ = {t_LN} nm, $W_{{wg}}$ = {W} nm, airclad")
         if SAVE_FIGS:
             os.makedirs(sfg2d_geometry_dir(t_LN, W), exist_ok=True)
             fig.savefig(os.path.join(sfg2d_geometry_dir(t_LN, W), f"sfg2d_delta_k_TE00_tLN{t_LN}nm_W{W}nm_airclad.svg"),
@@ -919,76 +634,8 @@ if SAVE_FIGS:
 SFG2D_TF_STEP_NM = 0.1  # coarse grid of the tuned wavelength [nm] (refined where the transfer function is non-zero)
 LAM2D_TF_NM = np.linspace(LAM_SOLVED_NM[0], LAM_SOLVED_NM[1],
                           int(round((LAM_SOLVED_NM[1] - LAM_SOLVED_NM[0]) / SFG2D_TF_STEP_NM)) + 1)
-
-
-def sfg2d_transfer(te00, flat_pt, L_um):
-    """
-    SFG transfer function of the device poled for one 2D flat point (a SFG2D_FLAT row): the shorter wavelength
-    lambda_short = flat_pt lam1_nm is fixed (a fixed laser) and the longer one is tuned over its whole valid range
-    (lambda_3 >= 400 nm, TE00 guided):
-        Delta_k_QPM(lambda) = Delta_k(lambda_short, lambda) - Delta_k(lambda_short, lambda_0),  T = sinc^2(Delta_k_QPM L/2)
-    with lambda_0 = flat_pt lam2_nm (T(lambda_0) = 1, Lambda = 2 pi / Delta_k(lambda_short, lambda_0)); qpm_transfer.
-    Returns (curve, info): curve has lam_long_nm, lam3_nm, dk_qpm_rad_per_um, transfer.
-    """
-    lam_fix, lam0 = float(flat_pt["lam1_nm"]), float(flat_pt["lam2_nm"])
-    dk_fun = lambda lam: delta_k_SFG(te00, lam, lam_fix)["delta_k_rad_per_um"].to_numpy()  # tuned = its lambda_1
-    coarse = delta_k_SFG(te00, LAM2D_TF_NM, lam_fix)
-    dk0 = dk_fun(np.array([lam0]))[0]
-    rate_x = np.abs(coarse["dDk_dlam1_rad_per_um_per_nm"].to_numpy()) * L_um / 2  # exact |dx/dlambda| [rad/nm]
-    lam, dk_qpm, transfer, q = qpm_transfer(dk_fun, LAM2D_TF_NM, coarse["delta_k_rad_per_um"].to_numpy(), rate_x,
-                                            lam0, dk0, L_um)
-    tunable = LAM2D_TF_NM[np.isfinite(coarse["delta_k_rad_per_um"].to_numpy())]
-    reliable = sfg2d_reliable(te00, lam, np.full_like(lam, lam_fix), lam3_sfg(lam, lam_fix))  # False: anticrossing
-    curve = pd.DataFrame({"lam_long_nm": lam, "lam3_nm": lam3_sfg(lam, lam_fix), "dk_qpm_rad_per_um": dk_qpm,
-                          "transfer": transfer, "reliable": reliable})
-    lobe = (lam >= np.nan_to_num(q["lobe_lo_nm"], nan=tunable.min())) & (lam <= np.nan_to_num(q["lobe_hi_nm"], nan=tunable.max()))
-    info = {"lam_fixed_nm": lam_fix, "lam0_long_nm": lam0, "lam0_lam3_nm": float(lam3_sfg(lam0, lam_fix)),
-            "delta_k0_rad_per_um": dk0, "period_um": 2 * np.pi / dk0, "fwhm_long_nm": q["fwhm_nm"],
-            "fwhm_lam3_nm": float(lam3_sfg(q["lobe_hi_nm"], lam_fix) - lam3_sfg(q["lobe_lo_nm"], lam_fix)),
-            "lobe_lo_long_nm": q["lobe_lo_nm"], "lobe_hi_long_nm": q["lobe_hi_nm"],
-            "tuning_lo_nm": tunable.min(), "tuning_hi_nm": tunable.max(), "fine_step_nm": q["fine_step_nm"],
-            "samples_per_fwhm": q["samples_per_fwhm"], "n_lobes_above_half": q["n_lobes_above_half"],
-            "te_frac_min": flat_pt["te_frac_min"], "main_lobe_reliable": bool(reliable[lobe].all())}
-    return curve, info
-
-
-def plot_sfg2d_transfer(dev, curve):
-    """
-    One 2D-SFG device (a one-row SFG2D_DEVICES frame): transfer function vs. the tuned wavelength (the longer one at the
-    flat point; the zoom can extend below the fixed one), zoomed to its peak, with lambda_3 on top. If the main lobe runs
-    past the end of the tunable range, the zoom uses its known half and the title gives a lower bound for the FWHM.
-    Grey bands: tuned wavelengths where one of the three waves is on a TE/TM anticrossing (sfg2d_reliable is False),
-    where the curve is not trustworthy.
-    """
-    d = dev.iloc[0]
-    bounds = (d["tuning_lo_nm"], d["tuning_hi_nm"])
-    setup = lambda ax, xlim=None, step=None: setup_sfg_axes(ax, bounds if xlim is None else xlim, step,
-                                                            lam2=d["lam_fixed_nm"], xlabel="tuned wavelength (nm)")
-    one_sided = d["fwhm_long_nm"] if np.isfinite(d["fwhm_long_nm"]) else (
-        d["tuning_hi_nm"] - d["lobe_lo_long_nm"] if np.isfinite(d["lobe_lo_long_nm"]) else d["lobe_hi_long_nm"] - d["tuning_lo_nm"])
-    xlim = zoom_window(dev.assign(fwhm_long_nm=one_sided), suffix="long", bounds=bounds)
-    if np.isfinite(d["fwhm_long_nm"]):
-        fwhm = f"FWHM = {fmt_3sig(d['fwhm_long_nm'])} nm"
-    elif np.isfinite(one_sided):
-        fwhm = f"FWHM > {fmt_3sig(one_sided)} nm (the main lobe runs past the end of the tunable range)"
-    else:
-        fwhm = "FWHM n/a"
-    title = (rf"$t_{{LN}}$ = {d['t_LN_nm']} nm, $W_{{wg}}$ = {d['W_wg_nm']} nm, airclad, SFG: fixed "
-             rf"$\lambda$ = {d['lam_fixed_nm']:.1f} nm, $L_{{pol}}$ = {L_POL_MM:g} mm" + "\n" + fwhm)
-    fig, ax = plot_transfer(dev, [curve], "lam_long_nm", setup, bounds,
-                            r"SFG transfer function $\mathrm{sinc}^2(\Delta k_{QPM} L_{pol}/2)$", title, xlim=xlim)
-    # Grey bands over the unreliable stretches of the tuned wavelength that are in view (title note only if any)
-    lo, hi = ax.get_xlim()
-    lam, bad = curve["lam_long_nm"].to_numpy(), ~curve["reliable"].to_numpy() & np.isfinite(curve["transfer"].to_numpy())
-    edges = np.flatnonzero(np.diff(np.r_[0, bad.astype(int), 0]))
-    spans = [(lam[a], lam[b - 1]) for a, b in zip(edges[::2], edges[1::2]) if lam[b - 1] >= lo and lam[a] <= hi]
-    for a, b in spans:
-        ax.axvspan(max(a, lo), min(b, hi), color="0.85", zorder=0, lw=0)
-    if spans:
-        ax.set_title(title + "; grey: TE/TM anticrossing (unreliable)", fontsize=TITLE_FS, pad=12)
-        ax.set_xlim(lo, hi)
-    return fig, ax
-
+# sfg2d_transfer (the shorter wavelength fixed, the longer one tuned over LAM2D_TF_NM) and plot_sfg2d_transfer (zoomed to
+# the peak, grey bands where a wave is on a TE/TM anticrossing): analyze_sfg_common.py
 
 if SFG2D_SETTINGS != (SFG2D_STEP_NM, SFG2D_EDGE_MARGIN_NM, SFG2D_TE_FRAC_MIN, SFG2D_NG_GAP_MAX, STITCH_SEAMS):
     raise RuntimeError("2D-SFG constants changed since section 11 found the flat points: re-run section 11 first")
@@ -997,7 +644,8 @@ for _fig in globals().get("SFG2D_TF_FIGS", {}).values():  # re-running this cell
 SFG2D_TF_FIGS = {}
 sfg2d_rows, SFG2D_CURVES = [], []
 for _, fp in SFG2D_FLAT.iterrows():
-    curve, info = sfg2d_transfer(load_tracks(fp["t_LN_nm"], fp["W_wg_nm"], "TE00"), fp, L_POL_UM)
+    curve, info = sfg2d_transfer(load_tracks(fp["t_LN_nm"], fp["W_wg_nm"], "TE00"), fp, L_POL_UM, LAM2D_TF_NM,
+                                 SFG2D_TE_FRAC_MIN, SFG2D_NG_GAP_MAX)
     sfg2d_rows.append({"t_LN_nm": fp["t_LN_nm"], "W_wg_nm": fp["W_wg_nm"], "x_point": "black" if fp["best"] else "red",
                        **info})
     SFG2D_CURVES.append(curve)
@@ -1025,16 +673,17 @@ if not (SAVE_FIGS or SHOW_INDIVIDUAL_FIGS):
     print("section 12: SAVE_FIGS and SHOW_INDIVIDUAL_FIGS are both False, so no 2D-SFG transfer-function figures were made")
 else:
     if SAVE_FIGS:  # this L_pol's transfer plots from earlier runs: their fixed wavelengths may differ now (stale)
-        stale = glob.glob(os.path.join(SFG2D_DIR, "tLN*nm", "W*nm",
+        stale = glob.glob(os.path.join(glob.escape(SFG2D_DIR), "tLN*nm", "W*nm",
                                        f"sfg2d_transfer_TE00_tLN*nm_W*nm_fixed-*nm_Lpol{L_POL_MM:g}mm_airclad.svg"))
         for f in stale:
             os.remove(f)
         if stale:
             print(f"removed {len(stale)} 2D-SFG transfer plots (L_pol = {L_POL_MM:g} mm) from an earlier run before saving")
     for i, dev in SFG2D_DEVICES.iterrows():
-        fig, ax = plot_sfg2d_transfer(SFG2D_DEVICES.loc[[i]], SFG2D_CURVES[i])
+        t_LN, W = dev["t_LN_nm"], dev["W_wg_nm"]
+        fig, ax = plot_sfg2d_transfer(SFG2D_DEVICES.loc[[i]], SFG2D_CURVES[i],
+                                      rf"$t_{{LN}}$ = {t_LN} nm, $W_{{wg}}$ = {W} nm, airclad", L_POL_MM, width_colors([W]))
         if SAVE_FIGS:
-            t_LN, W = dev["t_LN_nm"], dev["W_wg_nm"]
             os.makedirs(sfg2d_geometry_dir(t_LN, W), exist_ok=True)
             fig.savefig(os.path.join(sfg2d_geometry_dir(t_LN, W), f"sfg2d_transfer_TE00_tLN{t_LN}nm_W{W}nm_fixed-"
                                      f"{dev['lam_fixed_nm']:.1f}nm_Lpol{L_POL_MM:g}mm_airclad.svg"), dpi=DPI, transparent=True)

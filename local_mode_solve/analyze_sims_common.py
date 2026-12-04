@@ -1,13 +1,16 @@
 """
-Shared helpers of the MPBX sweep analysis scripts (analyze_airclad_sims.py, analyze_undercut_sims.py): reading a
-sweep's tracked modes, the TE00 -> TE00 SHG phase mismatch Delta_k(lambda) and its flat points, first-order QPM
-transfer functions sinc^2(Delta_k_QPM L / 2), and the plot formatting both scripts share.
+Shared helpers of the MPBX sweep analysis scripts (analyze_airclad_sims.py, analyze_undercut_sims.py, SFG_2799.py):
+reading a sweep's tracked modes and plotting their dispersion, the TE00 -> TE00 SHG phase mismatch Delta_k(lambda) and
+its flat points, first-order QPM transfer functions sinc^2(Delta_k_QPM L / 2), and the plot formatting the scripts
+share. The SFG counterparts (Delta_k = k_3 - k_2 - k_1, 2D maps, their flat points and transfer functions) are in
+analyze_sfg_common.py.
 
 Units: lengths in nm unless a name says _um; wavenumbers and Delta_k in rad/um; poling period in um.
 Convention (same as qpm_tools.py): Delta_k = k_SH - 2 k_FH, first-order QPM poling period Lambda = 2 pi / Delta_k.
 
-To change a constant below (plot formatting, FH grid, transfer-function grid), edit it here: both scripts reload this
-module in their import cell, so when running them cell by cell, re-run the import cell and then the cells that use it.
+To change a constant below (plot formatting, FH grid, transfer-function grid), edit it here: the scripts reload this
+module (and analyze_sfg_common.py) in their import cell, so when running them cell by cell, re-run the import cell and
+then the cells that use it.
 (TF_X_MAX, TF_PHASE_STEP and ZOOM_MARGIN_FWHM are read only by the functions here, so a script can also override one
 for itself, e.g. `import analyze_sims_common as asc; asc.TF_PHASE_STEP = 0.02`. The others are also copied into the
 scripts by their `from analyze_sims_common import ...`, so overriding them that way would reach only some figures.)
@@ -24,7 +27,7 @@ import numpy as np
 import pandas as pd
 from scipy.interpolate import CubicHermiteSpline, CubicSpline
 
-# Plot formatting (both scripts)
+# Plot formatting (all the analysis scripts, and the SFG plots of analyze_sfg_common.py)
 LABEL_FS = 14
 TITLE_FS = 14
 LEGEND_FS = 12
@@ -32,6 +35,8 @@ TICK_FS = 12
 FIGSIZE = (13.33, 7.5)  # default PowerPoint slide [in]
 DPI = 300
 FH_REF_LINES_NM = (1550, 1348, 1060)  # dashed vertical reference lines at these FH wavelengths [nm] (all plots)
+# Mode-dispersion plots (plot_tracked_modes): color of TEmn / TMmn by its order m (as dispersion_error_plot_2799.ipynb)
+MODE_COLORS = ("#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948")
 
 LAM_FH_NM = np.arange(800, 2000 + 1, 1.0)  # SHG FH grid [nm]; lambda_SH = lambda_FH / 2 spans 400-1000 nm
 
@@ -164,6 +169,49 @@ def read_modes(fpath_modes):
     df = pd.read_csv(fpath_modes)
     df.insert(1, "lam_nm", np.rint(1000 * df["lam_um"]).astype(int))
     return df
+
+
+def plot_tracked_modes(tracks, y_col, ylabel, title, xlim=(400, 2000), hybrid_min=0.1):
+    """
+    y_col (e.g. neff or ng) vs. wavelength of every tracked mode branch in tracks (read_tracks with target=None), one
+    curve per target: TE solid, TM dashed, colored by the mode order m of TEmn / TMmn (MODE_COLORS[m]). A branch is
+    drawn only where that mode is guided (it ends at its cutoff; a wavelength missing inside it breaks the line).
+    hybrid_min: hollow circles where min(te_frac, 1 - te_frac) >= this, i.e. the mode is a TE/TM mix (an anticrossing);
+    None: no circles. xlim: wavelength range [nm], ticks every 100 nm; dashed lines at FH_REF_LINES_NM. Returns (fig, ax).
+    """
+    fig, ax = plt.subplots(figsize=FIGSIZE, tight_layout=True)
+    lam_all = np.unique(tracks["lam_nm"])
+    hybrid_shown = False
+    for target in sorted(tracks["target"].unique(), key=lambda t: (t[:2], t[2:])):  # TE00, TE10, ..., TM00, ...
+        tr = tracks[tracks["target"] == target].set_index("lam_nm")
+        tr = tr.reindex(lam_all[(lam_all >= tr.index.min()) & (lam_all <= tr.index.max())])  # gaps -> NaN
+        m = int(target[2]) if len(target) > 2 and target[2].isdigit() else 0
+        color = MODE_COLORS[m % len(MODE_COLORS)]
+        ax.plot(tr.index, tr[y_col], color=color, ls="-" if target.startswith("TE") else "--", lw=2, label=target)
+        if hybrid_min is not None:
+            hybrid = np.minimum(tr["te_frac"], 1 - tr["te_frac"]) >= hybrid_min
+            if hybrid.any():
+                ax.plot(tr.index[hybrid], tr.loc[hybrid, y_col], ls="none", marker="o", ms=7, mfc="none", mec=color,
+                        mew=1.5, zorder=3)
+                hybrid_shown = True
+
+    for lam in FH_REF_LINES_NM:
+        ax.axvline(lam, color="k", ls="--", lw=1, alpha=0.5)
+    ax.set_xlim(*xlim)
+    ax.set_xticks(100 * np.arange(np.ceil(xlim[0] / 100 - 1e-9), np.floor(xlim[1] / 100 + 1e-9) + 1))
+    ax.xaxis.set_major_formatter(mticker.FuncFormatter(lambda v, _: f"{round(v, 6):.10g}"))
+    ax.set_xlabel("Wavelength (nm)", fontsize=LABEL_FS)
+    ax.set_ylabel(ylabel, fontsize=LABEL_FS)
+    ax.tick_params(labelsize=TICK_FS)
+    ax.grid(True, which="major", axis="both", color="k", alpha=0.5)
+    ax.set_title(title, fontsize=TITLE_FS)
+    handles, labels = ax.get_legend_handles_labels()
+    if hybrid_shown:
+        handles.append(plt.Line2D([], [], ls="none", marker="o", ms=7, mfc="none", mec="k", mew=1.5))
+        labels.append(f"TE/TM hybrid\n({hybrid_min:g} ≤ te_frac ≤ {1 - hybrid_min:g})")
+    ax.legend(handles, labels, title="Mode", fontsize=LEGEND_FS, title_fontsize=LEGEND_FS,
+              loc="center left", bbox_to_anchor=(1.01, 0.5))
+    return fig, ax
 
 
 # ============================================================================ #
