@@ -14,6 +14,8 @@ Figures (OUT_DIR = local_mode_solve/undercut_sim_results/), one subfolder tLN<t>
     delta_k_TE00_SHG_tLN<t>nm_W<W>nm_airclad_undercut.svg                Delta_k vs. lambda_FH, one curve per t_undercut
     sh_transfer_TE00_SHG_tLN<t>nm_W<W>nm_Lpol<L>mm_airclad_undercut.svg       SH transfer functions, 800-2000 nm
     sh_transfer_TE00_SHG_tLN<t>nm_W<W>nm_Lpol<L>mm_airclad_undercut_zoom.svg  the same, zoomed to the peaks
+and, once per t_LN (section 3b):
+    gvm_TE00_SHG_FH<lambda>nm_tLN<t>nm_airclad_undercut.svg    SHG group-velocity mismatch map, W_wg x t_undercut
 
 Run it cell by cell (#%%) in VS Code / Spyder, or top to bottom: `python analyze_undercut_sims.py`.
 
@@ -40,14 +42,16 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import analyze_sims_common
 importlib.reload(analyze_sims_common)  # re-running this cell picks up edits to the shared module
-from analyze_sims_common import (DPI, LAM_FH_NM, MPBX_SIMS_DIR, build_geometry_table, delta_k_TE00, flat_points,
-                                 fmt_3sig, plot_delta_k_curves, plot_transfer_curves, read_modes, read_seams,
-                                 read_tracks, setup_wavelength_axes, sh_transfer, sweep_colors, te_frac_nodes_min,
-                                 zoom_window)
+from matplotlib.patches import Rectangle
+from analyze_sims_common import (DPI, FIGSIZE, LABEL_FS, LAM_FH_NM, MPBX_SIMS_DIR, TICK_FS, TITLE_FS,
+                                 build_geometry_table, delta_k_TE00, flat_points, fmt_3sig, gvm_shg, plot_delta_k_curves,
+                                 plot_transfer_curves, read_modes, read_seams, read_tracks, setup_wavelength_axes,
+                                 sh_transfer, sweep_colors, te_frac_nodes_min, zoom_window)
 
 SAVE_FIGS = True    # True: write each figure as .svg into OUT_DIR/tLN<t>nm/
-SAVE_TABLES = False  # True: write the geometry, Delta_k, flat-point and SH-transfer device tables as .csv into OUT_DIR
-SHOW_FIGS = False   # True: also display every figure (3 per (t_LN, W_wg), 162 in all); False: only save them
+SAVE_TABLES = False  # True: write the geometry, Delta_k, flat-point, GVM and SH-transfer device tables as .csv into OUT_DIR
+SHOW_FIGS = False   # True: also display every per-(t_LN, W_wg) figure (3 per (t_LN, W_wg), 162 in all); False: only save
+                    # them (the 3 GVM maps of section 3b are always displayed)
 
 # Plot formatting (LABEL_FS, TITLE_FS, LEGEND_FS, TICK_FS, FIGSIZE, DPI), the FH reference lines (FH_REF_LINES_NM) and
 # the SHG FH grid (LAM_FH_NM) are shared with analyze_airclad_sims.py: set them in analyze_sims_common.py
@@ -80,6 +84,14 @@ TF_WIDTHS = {
     600: {"widths": range(300, 2000 + 1, 100), "red_x": False},
 }
 ISOSBESTIC_PTS = [584.0, 570.0, 548.0, 525.0]  # isosbestic points to mark on the transfer plots [nm]
+
+# SHG group-velocity mismatch maps (section 3b): TE00 fundamental (FH) at this wavelength, TE00 second harmonic (SH) at
+# half of it; GVM = 1/v_g2 - 1/v_g1 = (n_g,SH - n_g,FH) / c (2: SH, 1: FH). One W_wg x t_undercut map per t_LN, all on
+# one color scale; cells with te_frac < TE_FRAC_MIN at the FH or SH (TE/TM anticrossing: n_g uncertain) are hatched
+GVM_MISMATCH_WAV = 577*2.0  # FH wavelength [nm]
+if not LAM_FH_NM[0] <= GVM_MISMATCH_WAV <= LAM_FH_NM[-1]:
+    raise ValueError(f"GVM_MISMATCH_WAV = {GVM_MISMATCH_WAV} nm: the FH and its SH must be solved, so it must lie in "
+                     f"{LAM_FH_NM[0]:g}-{LAM_FH_NM[-1]:g} nm")
 
 #%% Paths (MPBX_SIMS_DIR, in analyze_sims_common.py, depends on the platform)
 SWEEP_DIRS = [os.path.join(MPBX_SIMS_DIR, d) for d in (
@@ -274,6 +286,83 @@ else:
     if SAVE_FIGS:
         print(f"saved {DK.groupby(['t_LN_nm', 'W_wg_nm'])['delta_k_rad_per_um'].count().gt(0).sum()} Delta_k figures "
               f"to {OUT_DIR}{os.sep}tLN<t_LN>nm")
+
+
+#%% 3b. SHG group-velocity mismatch at lambda_FH = GVM_MISMATCH_WAV: one W_wg x t_undercut map per t_LN
+# GVM = 1/v_g,SH - 1/v_g,FH = (n_g,SH - n_g,FH) / c (gvm_shg, analyze_sims_common.py), TE00 FH at GVM_MISMATCH_WAV and
+# TE00 SH at half of it. n_g is the solver's group index, interpolated as in delta_k_TE00, so GVM = 0 exactly at a flat
+# point (section 2b) at this FH wavelength.
+# One row per (t_LN, W_wg, t_undercut): lam_FH_nm, lam_SH_nm, ng_FH, ng_SH, dng, gvm_fs_per_mm, te_frac_min
+GVM = pd.DataFrame([{**dict(zip(GEOM_KEYS, g)), **gvm_shg(load_tracks(*g, "TE00"), GVM_MISMATCH_WAV)}
+                    for g in GEOMS.index])
+GVM_CLIM = (np.nanmin(GVM["gvm_fs_per_mm"]), np.nanmax(GVM["gvm_fs_per_mm"]))  # one color scale for every t_LN
+print_tables(GVM.set_index(GEOM_KEYS)["gvm_fs_per_mm"].round(0),
+             f"GVM = 1/v_g,SH - 1/v_g,FH [fs/mm], TE00 FH at {GVM_MISMATCH_WAV:g} nm, TE00 SH at "
+             f"{GVM_MISMATCH_WAV / 2:g} nm (NaN: TE00 cut off)")
+print(f"color scale of the maps (all t_LN): {GVM_CLIM[0]:.0f}-{GVM_CLIM[1]:.0f} fs/mm")
+_hyb = GVM[GVM["te_frac_min"] < TE_FRAC_MIN]
+if len(_hyb):
+    print(f"{len(_hyb)} of {len(GVM)} geometries have a TE/TM anticrossing at the FH or SH (te_frac < {TE_FRAC_MIN:g}: "
+          "n_g uncertain), hatched in the maps")
+
+
+def plot_gvm_map(gvm_t, t_LN_nm, clim):
+    """
+    GVM map of one t_LN (gvm_t: its GVM rows): one cell per (W_wg, t_undercut), colored by GVM on the inferno scale
+    clim = (low, high) [fs/mm] and labelled with its value. Hatched: TE/TM anticrossing at the FH or SH (te_frac <
+    TE_FRAC_MIN: n_g uncertain); grey: TE00 cut off or not simulated.
+    """
+    fig, ax = plt.subplots(figsize=FIGSIZE, tight_layout=True)
+    grid = lambda col: (gvm_t.pivot(index="t_undercut_nm", columns="W_wg_nm", values=col)
+                        .reindex(index=UC_NM, columns=W_WG_NM).to_numpy(dtype=float))
+    gvm, te_min = grid("gvm_fs_per_mm"), grid("te_frac_min")
+    cmap, norm = plt.get_cmap("inferno").with_extremes(bad="0.85"), plt.Normalize(*clim)
+    mesh = ax.pcolormesh(W_WG_NM, UC_NM, np.ma.masked_invalid(gvm), cmap=cmap, norm=norm, shading="nearest")
+    dW, dU = np.diff(W_WG_NM).min(), np.diff(UC_NM).min()  # cell size
+    hatched = False
+    for i, U in enumerate(UC_NM):
+        for j, W in enumerate(W_WG_NM):
+            if not np.isfinite(gvm[i, j]):
+                continue
+            r, g, b, _ = cmap(norm(gvm[i, j]))
+            ax.text(W, U, f"{gvm[i, j]:.0f}", ha="center", va="center", fontsize=TICK_FS - 3, zorder=4,
+                    color="k" if 0.299 * r + 0.587 * g + 0.114 * b > 0.5 else "w")  # dark text on bright cells
+            if te_min[i, j] < TE_FRAC_MIN:
+                ax.add_patch(Rectangle((W - dW / 2, U - dU / 2), dW, dU, fill=False, hatch="///", hatchcolor="0.55",
+                                       lw=0, zorder=3))
+                hatched = True
+    ax.set_xticks(W_WG_NM)
+    ax.set_yticks(UC_NM)
+    ax.set_xlabel(r"$W_{wg}$ (nm)", fontsize=LABEL_FS)
+    ax.set_ylabel(r"$t_{undercut}$ (nm)", fontsize=LABEL_FS)
+    ax.tick_params(labelsize=TICK_FS)
+    ax.set_title(rf"$t_{{LN}}$ = {t_LN_nm} nm, airclad, undercut: TE00 SHG group-velocity mismatch at $\lambda_{{FH}}$ = "
+                 rf"{GVM_MISMATCH_WAV:g} nm ($\lambda_{{SH}}$ = {GVM_MISMATCH_WAV / 2:g} nm)"
+                 + (f"\nhatched: TE/TM anticrossing at the FH or SH (te_frac < {TE_FRAC_MIN:g}: $n_g$ uncertain)"
+                    if hatched else ""), fontsize=TITLE_FS)
+    cbar = fig.colorbar(mesh, ax=ax, pad=0.02)
+    cbar.set_label(r"GVM $= 1/v_{g,SH} - 1/v_{g,FH}$ (fs/mm)", fontsize=LABEL_FS)
+    cbar.ax.tick_params(labelsize=TICK_FS)
+    return fig, ax
+
+
+for _fig in globals().get("GVM_FIGS", {}).values():  # re-running this cell: close the previous run's figures
+    plt.close(_fig)
+GVM_FIGS = {}
+for t_LN, gvm_t in GVM.groupby("t_LN_nm"):
+    fig, ax = plot_gvm_map(gvm_t, t_LN, GVM_CLIM)
+    GVM_FIGS[t_LN] = fig
+    if SAVE_FIGS:
+        fig.savefig(os.path.join(tLN_dir(t_LN), f"gvm_TE00_SHG_FH{GVM_MISMATCH_WAV:g}nm_tLN{t_LN}nm_airclad_undercut.svg"),
+                    dpi=DPI, transparent=True)
+plt.show()
+if SAVE_FIGS:
+    print(f"saved {len(GVM_FIGS)} GVM maps to {OUT_DIR}{os.sep}tLN<t_LN>nm")
+if SAVE_TABLES:
+    os.makedirs(OUT_DIR, exist_ok=True)
+    _name = f"gvm_TE00_SHG_FH{GVM_MISMATCH_WAV:g}nm_airclad_undercut.csv"
+    GVM.to_csv(os.path.join(OUT_DIR, _name), index=False, float_format="%.8g")
+    print(f"saved {_name} ({len(GVM)} rows) to {OUT_DIR}")
 
 
 #%% 4. SH transfer function sinc^2(Delta_k_QPM L_pol / 2) of devices poled at the flat points

@@ -1,9 +1,9 @@
 """
 Shared helpers of the MPBX sweep analysis scripts (analyze_airclad_sims.py, analyze_undercut_sims.py, SFG_2799.py):
-reading a sweep's tracked modes and plotting their dispersion, the TE00 -> TE00 SHG phase mismatch Delta_k(lambda) and
-its flat points, first-order QPM transfer functions sinc^2(Delta_k_QPM L / 2), and the plot formatting the scripts
-share. The SFG counterparts (Delta_k = k_3 - k_2 - k_1, 2D maps, their flat points and transfer functions) are in
-analyze_sfg_common.py.
+reading a sweep's tracked modes and plotting their dispersion, the TE00 -> TE00 SHG phase mismatch Delta_k(lambda),
+its flat points and group-velocity mismatch, first-order QPM transfer functions sinc^2(Delta_k_QPM L / 2), and the plot
+formatting the scripts share. The SFG counterparts (Delta_k = k_3 - k_2 - k_1, 2D maps, their flat points and
+transfer functions) are in analyze_sfg_common.py.
 
 Units: lengths in nm unless a name says _um; wavenumbers and Delta_k in rad/um; poling period in um.
 Convention (same as qpm_tools.py): Delta_k = k_SH - 2 k_FH, first-order QPM poling period Lambda = 2 pi / Delta_k.
@@ -317,6 +317,26 @@ def flat_points(dk_geom, cutoff_margin_nm=None):
         kind, best = "min_slope", np.nanargmin(np.abs(s))
         idx = np.array([best])
     return d.iloc[idx].assign(d2Dk_dlamSH2_rad_per_um_per_nm2=curv[idx], kind=kind, best=idx == best)
+
+
+C_UM_PER_FS = 0.299792458  # speed of light [um/fs]
+
+
+def gvm_shg(te00, fh_nm):
+    """
+    SHG group-velocity mismatch of one TE00 track (read_tracks) at the FH wavelength fh_nm [nm], SH at fh_nm / 2:
+        GVM = 1/v_g,SH - 1/v_g,FH = (n_g,SH - n_g,FH) / c   [fs/mm]
+    n_g is the solver's group index (material dispersion included), spline-interpolated as in delta_k_TE00, so GVM = 0
+    exactly where dDelta_k/dlambda = 0, i.e. at a flat point (flat_points) at this FH wavelength. te_frac_min: the smaller
+    te_frac of the solved points bracketing the FH and the SH (te_frac_nodes_min; low: a TE/TM anticrossing makes n_g
+    uncertain). NaN where TE00 is cut off at the FH or SH.
+    Returns a dict: lam_FH_nm, lam_SH_nm, ng_FH, ng_SH, dng (= n_g,SH - n_g,FH), gvm_fs_per_mm, te_frac_min.
+    """
+    d = delta_k_TE00(te00, [fh_nm]).iloc[0]
+    dng = d["ng_SH"] - d["ng_FH"]
+    return {"lam_FH_nm": d["lam_FH_nm"], "lam_SH_nm": d["lam_SH_nm"], "ng_FH": d["ng_FH"], "ng_SH": d["ng_SH"],
+            "dng": dng, "gvm_fs_per_mm": dng / C_UM_PER_FS * 1e3,  # [fs/um] -> [fs/mm]
+            "te_frac_min": float(min(te_frac_nodes_min(te00, fh_nm), te_frac_nodes_min(te00, fh_nm / 2)))}
 
 
 def te_frac_nodes_min(te00, lam_nm):

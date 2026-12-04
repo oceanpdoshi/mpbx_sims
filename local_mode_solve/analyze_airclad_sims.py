@@ -1,6 +1,7 @@
 """
 TE00 -> TE00 SHG phase mismatch Delta_k(lambda) of the air-clad TFLN ridge sweep (MPBX), its flat points, and the SH
-transfer functions sinc^2(Delta_k_QPM L_pol / 2) of devices poled at those flat points (sections 1-6); then the same
+transfer functions sinc^2(Delta_k_QPM L_pol / 2) of devices poled at those flat points (sections 1-6; section 3b: the
+SHG group-velocity mismatch 1/v_g,SH - 1/v_g,FH at one FH wavelength vs. W_wg); then the same
 for sum-frequency generation with a fixed lambda_2 and a design lambda_1 (sections 7-10); then SFG with lambda_1 and
 lambda_2 both free: Delta_k(lambda_1, lambda_2) maps, their 2D flat points, and transfer functions there (sections 11-12).
 
@@ -36,14 +37,15 @@ import analyze_sims_common
 import analyze_sfg_common
 importlib.reload(analyze_sims_common)  # re-running this cell picks up edits to the shared modules
 importlib.reload(analyze_sfg_common)   # (after analyze_sims_common, which it imports)
-from analyze_sims_common import (DPI, LAM_FH_NM, MPBX_SIMS_DIR, build_geometry_table, delta_k_TE00, flat_points,
-                                 plot_delta_k_curves, plot_transfer_curves, qpm_transfer, read_modes, read_seams,
-                                 read_tracks, setup_wavelength_axes, sh_transfer, sweep_colors, zoom_window)
+from analyze_sims_common import (C_UM_PER_FS, DPI, FIGSIZE, LABEL_FS, LAM_FH_NM, LEGEND_FS, MPBX_SIMS_DIR, TICK_FS,
+                                 TITLE_FS, build_geometry_table, delta_k_TE00, flat_points, gvm_shg, plot_delta_k_curves,
+                                 plot_transfer_curves, qpm_transfer, read_modes, read_seams, read_tracks,
+                                 setup_wavelength_axes, sh_transfer, sweep_colors, zoom_window)
 from analyze_sfg_common import (FLAT2D_COLUMNS, delta_k_SFG, lam3_sfg, plot_sfg2d_map, plot_sfg2d_transfer,
                                 setup_sfg_axes, sfg2d_flat_points, sfg2d_maps, sfg2d_transfer)
 
 SAVE_FIGS = True    # True: write each figure as .svg into OUT_DIR
-SAVE_TABLES = False  # True: write the geometry, Delta_k, flat-point and SH-transfer device tables as .csv into OUT_DIR
+SAVE_TABLES = False  # True: write the geometry, Delta_k, flat-point, GVM and SH-transfer device tables as .csv into OUT_DIR
 
 # Plot formatting (LABEL_FS, TITLE_FS, LEGEND_FS, TICK_FS, FIGSIZE, DPI), the FH reference lines (FH_REF_LINES_NM) and
 # the SHG FH grid (LAM_FH_NM) are shared with analyze_undercut_sims.py: set them in analyze_sims_common.py
@@ -67,6 +69,11 @@ TF_WIDTHS = {
     700: {"widths": range(300, 800 + 1, 100), "red_x": True},
 }
 SHOW_INDIVIDUAL_FIGS = False  # sections 6, 10-12: also display the per-geometry figures (else only saved, with SAVE_FIGS)
+
+# SHG group-velocity mismatch vs. W_wg (section 3b): TE00 fundamental (FH) at this wavelength, TE00 second harmonic (SH)
+# at half of it; GVM = 1/v_g2 - 1/v_g1 = (n_g,SH - n_g,FH) / c (2: SH, 1: FH)
+GVM_MISMATCH_WAV = 1154  # FH wavelength [nm]
+GVM_TE_FRAC_MIN = 0.9    # hollow markers where te_frac < this at the FH or SH (TE/TM anticrossing: n_g uncertain)
 
 # Sum-frequency generation (sections 7-10): TE00(lambda_1) + TE00(lambda_2) -> TE00(lambda_3),
 # omega_3 = omega_1 + omega_2 (1/lambda_3 = 1/lambda_1 + 1/lambda_2), Delta_k = k_3 - k_2 - k_1
@@ -97,7 +104,8 @@ if not LAMBDA_1_SFG[0] < LAMBDA_1_SFG[1]:
 if not LAMBDA_1_SFG[0] <= LAMBDA_1_QPM_SFG <= LAMBDA_1_SFG[1]:
     raise ValueError(f"LAMBDA_1_QPM_SFG = {LAMBDA_1_QPM_SFG} nm is outside LAMBDA_1_SFG = {LAMBDA_1_SFG} nm")
 for _name, _lam in (("LAMBDA_2_SFG", LAMBDA_2_SFG), ("LAMBDA_1_QPM_SFG", LAMBDA_1_QPM_SFG),
-                    ("lambda_3 at LAMBDA_1_QPM_SFG", 1 / (1 / LAMBDA_1_QPM_SFG + 1 / LAMBDA_2_SFG))):
+                    ("lambda_3 at LAMBDA_1_QPM_SFG", 1 / (1 / LAMBDA_1_QPM_SFG + 1 / LAMBDA_2_SFG)),
+                    ("GVM_MISMATCH_WAV", GVM_MISMATCH_WAV), ("its SH wavelength GVM_MISMATCH_WAV / 2", GVM_MISMATCH_WAV / 2)):
     if not LAM_SOLVED_NM[0] <= _lam <= LAM_SOLVED_NM[1]:
         raise ValueError(f"{_name} = {_lam:.1f} nm is outside the solved {LAM_SOLVED_NM[0]}-{LAM_SOLVED_NM[1]} nm range")
 _n_steps = (LAM_SOLVED_NM[1] - LAM_SOLVED_NM[0]) / SFG2D_STEP_NM if SFG2D_STEP_NM > 0 else np.nan
@@ -226,6 +234,84 @@ for t_LN, dk_t in DK.groupby("t_LN_nm"):
 plt.show()
 if SAVE_FIGS:
     print(f"saved {len(FIGS)} Delta_k figures to {OUT_DIR}")
+
+
+#%% 3b. SHG group-velocity mismatch at lambda_FH = GVM_MISMATCH_WAV vs. W_wg: one figure per t_LN
+# GVM = 1/v_g,SH - 1/v_g,FH = (n_g,SH - n_g,FH) / c, TE00 FH at GVM_MISMATCH_WAV and TE00 SH at half of it (gvm_shg,
+# analyze_sims_common.py). n_g is the solver's group index (material dispersion included), spline-interpolated between
+# solved wavelengths, as in delta_k_TE00: GVM = 0 exactly where dDelta_k/dlambda = 0, i.e. at a flat point (section 2b).
+
+
+def gvm_table(fh_nm):
+    """
+    GVM of every geometry at FH wavelength fh_nm (gvm_shg): t_LN_nm, W_wg_nm, lam_FH_nm, lam_SH_nm, ng_FH, ng_SH,
+    dng = n_g,SH - n_g,FH, gvm_fs_per_mm = dng / c, te_frac_min (smaller te_frac of the solved points bracketing the FH
+    and the SH: below GVM_TE_FRAC_MIN, a TE/TM anticrossing makes n_g uncertain). NaN where TE00 is cut off at the FH.
+    """
+    return pd.DataFrame([{"t_LN_nm": t, "W_wg_nm": W, **gvm_shg(load_tracks(t, W, "TE00"), fh_nm)} for t, W in GEOMS.index])
+
+
+def plot_gvm(gvm_t, t_LN_nm):
+    """
+    GVM vs. W_wg of one t_LN (gvm_t: its gvm_table rows), with n_g,SH - n_g,FH on the right axis and the GVM = 0
+    (group-velocity matched) line. Hollow markers: TE/TM anticrossing at the FH or SH (te_frac < GVM_TE_FRAC_MIN).
+    """
+    fig, ax = plt.subplots(figsize=FIGSIZE, tight_layout=True)
+    W, gvm = gvm_t["W_wg_nm"].to_numpy(), gvm_t["gvm_fs_per_mm"].to_numpy()
+    hybrid = gvm_t["te_frac_min"].to_numpy() < GVM_TE_FRAC_MIN
+    ax.plot(W, gvm, "-", color="C0", lw=2, zorder=2)  # NaN (TE00 cut off) breaks the line
+    ax.plot(W[~hybrid], gvm[~hybrid], "o", color="C0", ms=8, zorder=3, label="TE00 FH, TE00 SH")
+    if (hybrid & np.isfinite(gvm)).any():
+        ax.plot(W[hybrid], gvm[hybrid], "o", mfc="w", mec="C0", mew=2, ms=8, zorder=3,
+                label=f"TE/TM anticrossing at FH or SH\n(te_frac < {GVM_TE_FRAC_MIN:g}: $n_g$ uncertain)")
+    ax.axhline(0, color="k", ls="--", lw=1, alpha=0.7, label=r"GVM = 0: group-velocity matched")
+    step = W_WG_NM[1] - W_WG_NM[0]
+    ax.set_xlim(W_WG_NM[0] - step / 2, W_WG_NM[-1] + step / 2)
+    ax.set_xticks(W_WG_NM)
+    ax.set_xlabel(r"$W_{wg}$ (nm)", fontsize=LABEL_FS)
+    ax.set_ylabel(r"GVM $= 1/v_{g,SH} - 1/v_{g,FH}$ (fs/mm)", fontsize=LABEL_FS)
+    ax.tick_params(labelsize=TICK_FS)
+    ax.grid(True, which="major", axis="both", color="k", alpha=0.5)
+    cut = W[np.isnan(gvm)]
+    ax.set_title(rf"$t_{{LN}}$ = {t_LN_nm} nm, airclad: TE00 SHG group-velocity mismatch at $\lambda_{{FH}}$ = "
+                 rf"{GVM_MISMATCH_WAV:g} nm ($\lambda_{{SH}}$ = {GVM_MISMATCH_WAV / 2:g} nm)"
+                 + (f"\nno point at $W_{{wg}}$ = {', '.join(f'{w:g}' for w in cut)} nm: TE00 cut off" if cut.size else ""),
+                 fontsize=TITLE_FS)
+    ax_n = ax.secondary_yaxis("right", functions=(lambda g: g * C_UM_PER_FS / 1e3, lambda d: d / C_UM_PER_FS * 1e3))
+    ax_n.set_ylabel(r"$n_{g,SH} - n_{g,FH}$", fontsize=LABEL_FS)
+    ax_n.tick_params(labelsize=TICK_FS)
+    ax.legend(fontsize=LEGEND_FS, loc="center left", bbox_to_anchor=(1.1, 0.5))
+    return fig, ax
+
+
+GVM = gvm_table(GVM_MISMATCH_WAV)
+GVM_SETTINGS = (GVM_MISMATCH_WAV, STITCH_SEAMS)  # what GVM was computed with
+print(f"GVM = 1/v_g,SH - 1/v_g,FH [fs/mm], TE00 FH at {GVM_MISMATCH_WAV:g} nm, TE00 SH at {GVM_MISMATCH_WAV / 2:g} nm "
+      "(NaN: TE00 cut off):")
+print(GVM.pivot(index="t_LN_nm", columns="W_wg_nm", values="gvm_fs_per_mm").round(0).to_string())
+_hyb = GVM[(GVM["te_frac_min"] < GVM_TE_FRAC_MIN) & GVM["gvm_fs_per_mm"].notna()]
+if len(_hyb):
+    print(f"TE/TM anticrossing at the FH or SH (te_frac < {GVM_TE_FRAC_MIN:g}, hollow markers) for (t_LN, W_wg):",
+          list(_hyb[["t_LN_nm", "W_wg_nm"]].itertuples(index=False, name=None)))
+
+for _fig in globals().get("GVM_FIGS", {}).values():  # re-running this cell: close the previous run's figures
+    plt.close(_fig)
+GVM_FIGS = {}
+for t_LN, gvm_t in GVM.groupby("t_LN_nm"):
+    fig, ax = plot_gvm(gvm_t, t_LN)
+    GVM_FIGS[t_LN] = fig
+    if SAVE_FIGS:
+        os.makedirs(OUT_DIR, exist_ok=True)
+        fig.savefig(os.path.join(OUT_DIR, f"gvm_TE00_SHG_FH{GVM_MISMATCH_WAV:g}nm_tLN{t_LN}nm_airclad.svg"), dpi=DPI,
+                    transparent=True)
+plt.show()
+if SAVE_FIGS:
+    print(f"saved {len(GVM_FIGS)} GVM figures to {OUT_DIR}")
+if SAVE_TABLES:
+    os.makedirs(OUT_DIR, exist_ok=True)
+    GVM.to_csv(os.path.join(OUT_DIR, f"gvm_TE00_SHG_FH{GVM_MISMATCH_WAV:g}nm_airclad.csv"), index=False,
+               float_format="%.8g")
+    print(f"saved gvm_TE00_SHG_FH{GVM_MISMATCH_WAV:g}nm_airclad.csv ({len(GVM)} rows) to {OUT_DIR}")
 
 
 #%% 4. SH transfer function sinc^2(Delta_k_QPM L_pol / 2) of devices poled at the flat points
