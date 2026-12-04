@@ -32,7 +32,7 @@ bash chunked_sweep/supercloud/submit_geometry_sweep.sh my_geoms.csv   # many geo
 | `results_io.py` | writes the per-geometry result files and **reads them** (`load_modes`, `load_tracks`, `load_field`, `list_geometries`, `load_all_tracks`) |
 | `collect_run.py` | run-level tables over all geometries of a run (`run_summary.csv`, `all_tracks.csv`) |
 | `make_geometries.py` | writes a geometry list (CSV) from lists of widths, thicknesses, ... |
-| `geometries_example.csv` | the CSV format (incl. the optional `t_undercut` column: the rib type) |
+| `geometries_example.csv` | the CSV format (incl. the optional `t_undercut` column: the rib type; a `conformal_clad` column is also optional, §4.4) |
 | `analyze_results.py` | notebook-style (#%%) plotting examples |
 | `supercloud/setup_env.sh` | one-time environment setup on a login node |
 | `supercloud/submit_single_geometry.sh` | submit one geometry (also `--test`, `--dry-run`, `--resume`) |
@@ -330,6 +330,12 @@ below the LN at `SIDEWALL_DEG`, leaving a pedestal with air around it). An under
 a run folder is made. Its geometry name ends in `_undercut<nm>`. The same holds for
 `gpu_sweep/supercloud/submit_single_geometry_gpu.sh`.
 
+The cladding profile is the `CONFORMAL_CLAD` setting: `0` = planar (`T_CLAD` is the height of the
+SiO2 top above the ridge top); `1` = a **conformal coat** (`tfln_rib.RibGeometryConformalClad`: SiO2
+`T_CLAD` thick on every LN face, top, sidewalls and slab, with air above). It needs `T_UNDERCUT=0`.
+A coat of `T_CLAD` 0 or inf, or one on an unetched film, is the planar structure and is run (and
+named) as one. Otherwise the geometry name ends in `_conformal`.
+
 It creates `outputs/<RUN_NAME>_<date-time>/` with `geometries.csv` (one row), `run_info.txt` (git
 commits, settings, job id), `logs/`, a **copy of this repo's code** in `code/` (so editing
 `sweep_config.py` or pulling while the job waits in the queue cannot change the run; a resume uses the
@@ -352,6 +358,16 @@ rib; `make_geometries.py`: the `T_UNDERCUT` list, which only pairs undercuts wit
 prints how many geometries of each kind it holds; a bad row stops it before anything is submitted.
 An undercut rib's window also keeps its pedestal `MIN_UNDERCUT_MARGIN` (0.25 µm) inside the window
 (substrate below, air beside); this can enlarge a chunk's window, which the dry run reports.
+
+The cladding profile is the CSV's optional `conformal_clad` column (empty / 0 = planar `t_clad`,
+1 = a conformal SiO2 coat `t_clad` thick on every LN face, air above; `make_geometries.py`: the
+`CONFORMAL` list, which writes the column only when a row is conformal). A coat sweep is
+`CONFORMAL = [True]` with the thicknesses in `T_CLAD`; keep them multiples of the pitch (the dry run
+notes any that are not). A conformal coat is never combined with an undercut. Its window keeps the
+coat `MIN_COAT_MARGIN` (0.25 µm) inside, with air above and beside it. Otherwise the coat would
+touch the periodic image of the substrate. The plan also warns when a coat is thinner than a pixel
+along the sidewall normal. `run_summary.csv` gets a `conformal_clad` column. In
+`analyze_sims_common.build_geometry_table`, index a coat sweep by `("t_LN_nm", "W_wg_nm", "t_clad_nm")`.
 
 * **Job array** (`submit_geometry_sweep.sh`): one array task per geometry (up to `MAX_TASKS`; beyond
   that a task solves rows k, k + N, ...), `CPUS = 24` cores each by default (two geometries per

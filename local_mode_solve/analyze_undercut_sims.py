@@ -79,6 +79,7 @@ TF_WIDTHS = {
     500: {"widths": range(300, 2000 + 1, 100), "red_x": False},
     600: {"widths": range(300, 2000 + 1, 100), "red_x": False},
 }
+ISOSBESTIC_PTS = [584.0, 570.0, 548.0, 525.0]  # isosbestic points to mark on the transfer plots [nm]
 
 #%% Paths (MPBX_SIMS_DIR, in analyze_sims_common.py, depends on the platform)
 SWEEP_DIRS = [os.path.join(MPBX_SIMS_DIR, d) for d in (

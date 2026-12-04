@@ -70,9 +70,9 @@ SHOW_INDIVIDUAL_FIGS = False  # sections 6, 10-12: also display the per-geometry
 
 # Sum-frequency generation (sections 7-10): TE00(lambda_1) + TE00(lambda_2) -> TE00(lambda_3),
 # omega_3 = omega_1 + omega_2 (1/lambda_3 = 1/lambda_1 + 1/lambda_2), Delta_k = k_3 - k_2 - k_1
-LAMBDA_2_SFG = 1270          # fixed input wavelength lambda_2 [nm] (in the SFG plot titles)
-LAMBDA_1_SFG = (1020, 1100)  # swept input wavelength lambda_1 range [nm] (x-axis of every SFG plot)
-LAMBDA_1_QPM_SFG = 1060      # lambda_1 [nm] each SFG device is poled for (Delta_k_QPM = 0; black X); inside LAMBDA_1_SFG
+LAMBDA_2_SFG = 1040          # fixed input wavelength lambda_2 [nm] (in the SFG plot titles)
+LAMBDA_1_SFG = (1250, 1350)  # swept input wavelength lambda_1 range [nm] (x-axis of every SFG plot)
+LAMBDA_1_QPM_SFG = 1300      # lambda_1 [nm] each SFG device is poled for (Delta_k_QPM = 0; black X); inside LAMBDA_1_SFG
 # Widths [nm] to plot SFG transfer functions for, per t_LN [nm] (geometries with TE00 cut off are skipped)
 SFG_TF_WIDTHS = {
     200: range(300, 2000 + 1, 100),
@@ -82,6 +82,7 @@ SFG_TF_WIDTHS = {
     600: range(300, 2000 + 1, 100),
     700: range(300, 2000 + 1, 100),
 }
+ISOSBESTIC_PTS = [584.0, 570.0, 548.0, 525.0]  # isosbestic points to mark on the transfer plots [nm]
 
 # 2D SFG (sections 11-12): lambda_1 and lambda_2 both free over the solved 400-2000 nm, all three waves TE00
 SFG2D_STEP_NM = 2            # grid step of the Delta_k(lambda_1, lambda_2) maps [nm]

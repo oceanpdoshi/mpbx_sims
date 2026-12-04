@@ -459,7 +459,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", required=True, help="output folder (one sub-folder per geometry)")
     ap.add_argument("--geom", default="{}", help="JSON dict of RibGeometry parameters (default geometry otherwise); "
-                    "t_undercut > 0 makes it an undercut rib (RibGeometryUndercut)")
+                    "t_undercut > 0 makes it an undercut rib (RibGeometryUndercut), conformal_clad true a "
+                    "conformal SiO2 coat t_clad thick (RibGeometryConformalClad)")
     ap.add_argument("--name", default=None)
     ap.add_argument("--geom-csv", default=None)
     ap.add_argument("--row", type=int, default=None)

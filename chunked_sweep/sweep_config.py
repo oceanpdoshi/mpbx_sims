@@ -70,6 +70,10 @@ MIN_UNDERCUT_MARGIN = 0.25  # undercut rib (t_undercut > 0) only: its SiO2 pedes
                         # this far [µm] inside the window: substrate below its base, air beside it (else
                         # the window is enlarged; it stays centered on the LN film). The field decay is
                         # MIN_MARGIN's job; this only keeps the structure itself inside the window.
+MIN_COAT_MARGIN = 0.25  # conformal cladding (conformal_clad) only: the coat must end at least this far
+                        # [µm] inside the window, air above and beside it (else the window is enlarged,
+                        # centered on the LN film): a coat crossing the edge would touch the periodic
+                        # image of the substrate. Like MIN_UNDERCUT_MARGIN, it only keeps the structure in.
 K_TOL = 1e-8            # Newton tolerance on k [1/µm]; n_eff is converged to ~K_TOL·λ
 EIG_TOL = 1e-8          # LOBPCG relative residual tolerance
 

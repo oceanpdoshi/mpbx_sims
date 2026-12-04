@@ -40,8 +40,25 @@ into the SiO2 at the same sidewall angle, leaving the LN on a SiO2 pedestal. No 
    |         SiO2 substrate          |      (fills the window below y_sub)
    air everywhere else: beside the ridge and the pedestal, and above.
 
+Conformal-clad rib (RibGeometryConformalClad): the SiO2 cladding coats every LN face with the
+same thickness t_clad, measured perpendicular to the face, so its outer surface is the ridge
+offset outward by t_clad with sharp corners. Air above.
+
+                  |<-- w_top -->|
+             _______________________          ___ y_top + t_clad = y_clad_top
+            /    _______________    \         ___ y_top
+           /    /               \    \            (outer top width w_clad_top
+   _______/    /       LN        \    \_______ ___ y_slab + t_clad = y_clad_slab
+              /                   \                = w_top + 2·t_clad·tan(θ/2))
+   __________/                     \__________ ___ y_slab
+  |                 LN slab                   |
+  |___________________________________________| ___ y0
+                 SiO2 substrate
+   SiO2 between the two outlines (t_clad thick on the top, the sidewalls and the slab).
+
 ``make_geometry(**params)`` picks the class from the parameters: t_undercut > 0 gives a
-RibGeometryUndercut, a missing / 0 t_undercut a RibGeometry (the sweep CSVs use this toggle).
+RibGeometryUndercut, a missing / 0 t_undercut a RibGeometry (the sweep CSVs use this toggle);
+a true ``conformal_clad`` gives a RibGeometryConformalClad.
 """
 from __future__ import annotations
 
@@ -91,6 +108,85 @@ def ln_indices(lam):
 def sio2_index(lam):
     """n of the Malitson SiO2 model at ``lam`` [µm]."""
     return float(np.sqrt(np.asarray(eps_dispersion(SiO2, 1.0 / lam)[0])[0, 0]))
+
+
+def layered_slab_neff(n_layers, t_layers, n_below, n_above, omega, pol="TE", n_scan=4000):
+    """Fundamental-mode n_eff of a planar MULTILAYER slab: isotropic layers ``n_layers[i]``,
+    ``t_layers[i]`` µm thick, listed bottom to top, between the half-spaces ``n_below`` and
+    ``n_above``, at ω = 1/λ [µm⁻¹]. pol "TE" (E in the layer plane: E and E' continuous) or
+    "TM" (H in the plane: H and H'/n² continuous); for the x-cut film use n_e (TE) and n_o (TM),
+    as ``cutoff_index`` does with mpbjax.bend.slab_neff (which it equals for a single layer).
+
+    The transfer-matrix residual (bottom half-space decaying in, top one decaying out) is a
+    continuous function of n_eff whose zeros are the guided modes; the highest sign change on
+    an ``n_scan``-point scan of (max(n_below, n_above), max(n_layers)) is the fundamental mode,
+    bisected to machine precision. Returns max(n_below, n_above) when nothing is guided, as
+    slab_neff does. Evanescent layers are propagated with the transfer matrix divided by
+    cosh(g·t) > 0 (signs unchanged), so a thick layer cannot overflow.
+
+    Limitation: two guided modes closer in n_eff than one scan step cancel their sign changes
+    and are missed. That needs near-degenerate supermodes of separated high-index layers or
+    a layer many wavelengths thick; for the TFLN slab + coat stacks of ``cutoff_index`` the
+    fundamental mode is well separated. Raise ``n_scan`` for other stacks."""
+    n_layers = [float(n) for n in n_layers]
+    t_layers = [float(t) for t in t_layers]
+    if len(n_layers) != len(t_layers) or not n_layers:
+        raise ValueError(f"need one thickness per layer, got {len(n_layers)} indices and {len(t_layers)} thicknesses")
+    if not all(math.isfinite(t) and t >= 0 for t in t_layers):
+        raise ValueError(f"layer thicknesses must be finite and >= 0, got {t_layers}")
+    if not all(math.isfinite(n) and n > 0 for n in n_layers + [float(n_below), float(n_above)]):
+        raise ValueError(f"indices must be finite and > 0, got {n_layers}, {n_below}, {n_above}")
+    if not (math.isfinite(omega) and omega > 0):
+        raise ValueError(f"omega must be finite and > 0, got {omega}")
+    if pol not in ("TE", "TM"):
+        raise ValueError(f"pol must be 'TE' or 'TM', got {pol!r}")
+    if int(n_scan) < 2:
+        raise ValueError(f"n_scan must be >= 2, got {n_scan}")
+    k0 = 2.0 * math.pi * float(omega)
+    n_lo, n_hi = max(n_below, n_above), max(n_layers)
+    if n_hi <= n_lo:
+        return float(n_lo)
+
+    def weight(n):                          # the continuous quantity is psi' / weight
+        return 1.0 if pol == "TE" else n * n
+
+    def residual(neff):
+        psi, phi = 1.0, k0 * math.sqrt(max(neff ** 2 - n_below ** 2, 0.0)) / weight(n_below)
+        for n, t in zip(n_layers, t_layers):
+            q2, p = k0 ** 2 * (n * n - neff * neff), weight(n)
+            if q2 > 0:                      # oscillating in this layer
+                q = math.sqrt(q2)
+                c, s = math.cos(q * t), math.sin(q * t)
+                psi, phi = c * psi + p / q * s * phi, -q / p * s * psi + c * phi
+            elif q2 < 0:                    # evanescent: the cosh-matrix / cosh(g·t), no overflow
+                g = math.sqrt(-q2)
+                th = math.tanh(g * t)
+                psi, phi = psi + p / g * th * phi, g / p * th * psi + phi
+            else:
+                psi = psi + p * t * phi
+            scale = max(abs(psi), abs(phi))     # positive rescaling: the residual's sign is unchanged
+            if scale > 0:
+                psi, phi = psi / scale, phi / scale
+        return phi + k0 * math.sqrt(max(neff ** 2 - n_above ** 2, 0.0)) / weight(n_above) * psi
+
+    span = n_hi - n_lo
+    scan = n_hi - span * np.linspace(1e-12, 1.0 - 1e-12, int(n_scan))     # high -> low
+    f = np.array([residual(n) for n in scan])
+    flips = np.flatnonzero(np.sign(f[:-1]) * np.sign(f[1:]) < 0)
+    if flips.size == 0:
+        return float(n_lo)
+    i = int(flips[0])                       # highest-n_eff root: the fundamental mode
+    a, b, fa = scan[i + 1], scan[i], f[i + 1]
+    for _ in range(200):
+        m = 0.5 * (a + b)
+        if m in (a, b):
+            break
+        fm = residual(m)
+        if np.sign(fm) == np.sign(fa):
+            a, fa = m, fm
+        else:
+            b = m
+    return float(0.5 * (a + b))
 
 
 def check_material_frame(lam=1.55, verbose=True):
@@ -203,14 +299,17 @@ class RibGeometry:
     def as_dict(self):
         return {f.name: getattr(self, f.name) for f in dataclasses.fields(self)}
 
-    def describe(self):
-        clad = ("SiO2 everywhere above (fully clad)" if self.fully_clad else
+    def _clad_text(self):
+        """The cladding part of ``describe()``."""
+        return ("SiO2 everywhere above (fully clad)" if self.fully_clad else
                 "none (air)" if self.t_clad == 0 else
                 f"planar SiO2, top surface {self.t_clad:.3f} µm above the ridge top")
+
+    def describe(self):
         return (f"LN film t_ln = {self.t_ln:.3f} µm, etch depth = {self.etch_depth:.3f} µm "
                 f"(slab {self.t_slab:.3f} µm), w_top = {self.w_top:.3f} µm, "
                 f"w_base = {self.w_base:.3f} µm, sidewall = {self.sidewall_deg:.1f}° from horizontal; "
-                f"cladding: {clad}; LN/SiO2 interface at y = {self.y0:+.3f} µm")
+                f"cladding: {self._clad_text()}; LN/SiO2 interface at y = {self.y0:+.3f} µm")
 
     # ---- mpbx shapes ----------------------------------------------------------------
     def shapes(self, far=200.0):
@@ -266,6 +365,14 @@ class RibGeometry:
     def outline(self, x_extent):
         """Polylines [(x, y), ...] tracing the material boundaries inside ``x_extent``."""
         xa, xb = x_extent
+        lines = self._film_outline(xa, xb)
+        if not self.fully_clad and self.t_clad > 0:
+            lines.append((np.array([xa, xb]), np.array([self.y_clad_top] * 2)))
+        return lines
+
+    def _film_outline(self, xa, xb, substrate_line=True):
+        """The LN part of ``outline``: ridge, slab top and (``substrate_line``) the LN /
+        substrate plane across the window."""
         lines = []
         if self.etch_depth > 0:          # ridge (trapezoid; closed when fully etched)
             xs = [-self.w_base / 2, -self.w_top / 2, self.w_top / 2, self.w_base / 2]
@@ -278,9 +385,8 @@ class RibGeometry:
             xr = self.w_base / 2 if self.etch_depth > 0 else xa
             lines.append((np.array([xa, xl]), np.array([self.y_slab] * 2)))
             lines.append((np.array([xr, xb]), np.array([self.y_slab] * 2)))
-        lines.append((np.array([xa, xb]), np.array([self.y0] * 2)))    # LN / substrate
-        if not self.fully_clad and self.t_clad > 0:
-            lines.append((np.array([xa, xb]), np.array([self.y_clad_top] * 2)))
+        if substrate_line:
+            lines.append((np.array([xa, xb]), np.array([self.y0] * 2)))    # LN / substrate
         return lines
 
     def cutoff_index(self, lam):
@@ -403,15 +509,195 @@ class RibGeometryUndercut(RibGeometry):
         return lines
 
 
+@dataclasses.dataclass(frozen=True)
+class RibGeometryConformalClad(RibGeometry):
+    """X-cut TFLN rib with a CONFORMAL SiO2 cladding (module docstring sketch), air above.
+
+    The SiO2 coats every LN face with the same thickness t_clad, measured perpendicular to the
+    face: on the ridge top, on both sidewalls and on the slab beside the ridge (for a fully
+    etched ridge, on the SiO2 substrate, with which it merges). Its outer surface is the ridge
+    offset outward by t_clad with sharp (mitered) corners: a trapezoid with the ridge's height
+    (etch_depth) and sidewall angle θ, t_clad higher and 2·t_clad·tan(θ/2) wider than the LN
+    ridge (so t_clad/sin θ beside each LN sidewall at any height), standing on the flat
+    cladding surface y_clad_slab = y_slab + t_clad.
+
+    Parameters: those of RibGeometry (w_top is still the LN ridge's top width), plus
+    t_clad         : conformal SiO2 thickness [µm], default 0.2. 0 (no cladding, air) and inf
+                     (SiO2 everywhere above) give the same structure as RibGeometry with that
+                     t_clad; so does an unetched film (etch_depth = 0), whose conformal coat is
+                     a planar layer t_clad thick. ``has_shell`` is False in those cases.
+    conformal_clad : always True. It is the tag ``as_dict()`` stores so that ``make_geometry``
+                     (and a saved ModeSweep's ``geometry``) rebuilds this class, not RibGeometry.
+
+    ``cutoff_index`` uses the 4-layer slab beside the ridge (SiO2 substrate | LN slab | t_clad
+    SiO2 | air), which the thin coat makes differ from RibGeometry's SiO2-clad slab.
+    """
+    t_clad: float = 0.200
+    conformal_clad: bool = True
+
+    def __post_init__(self):
+        super().__post_init__()
+        if not _flag_set(self.conformal_clad):
+            raise ValueError(f"RibGeometryConformalClad needs conformal_clad = True, got {self.conformal_clad!r} "
+                             "(use RibGeometry for a planar cladding)")
+        object.__setattr__(self, "conformal_clad", True)    # a plain bool (JSON), whatever truthy value came in
+
+    # ---- derived heights / widths ---------------------------------------------------
+    @property
+    def has_shell(self):
+        """True when the conformal coat differs from a planar cladding: a ridge (etch_depth > 0)
+        and 0 < t_clad < inf. Otherwise every method falls back to RibGeometry's."""
+        return self.etch_depth > 0 and 0 < self.t_clad < math.inf
+
+    @property
+    def _corner_offset(self):
+        """Extra half-width of the outer trapezoid over the LN ridge: t_clad·tan(θ/2) [µm]."""
+        return self.t_clad * math.tan(0.5 * math.radians(self.sidewall_deg))
+
+    @property
+    def w_clad_top(self):
+        """Width of the cladding's flat top surface (at y_clad_top) [µm]."""
+        return self.w_top + 2.0 * self._corner_offset
+
+    @property
+    def w_clad_base(self):
+        """Width of the cladding's outer trapezoid at its base, the concave corners on the
+        cladding surface beside the ridge (at y_clad_slab) [µm]."""
+        return self.w_base + 2.0 * self._corner_offset
+
+    @property
+    def y_clad_slab(self):
+        """Top surface of the cladding beside the ridge [µm] (inf if fully clad; y_slab if none)."""
+        return self.y_slab + self.t_clad
+
+    @property
+    def w_footprint(self):
+        return max(self.w_clad_base, self.w_clad_top) if self.has_shell else super().w_footprint
+
+    def shell_half_width(self, y):
+        """Half-width of the cladding's outer (SiO2 / air) surface at height ``y`` [µm], for
+        y_clad_slab <= y <= y_clad_top: the LN sidewall's half-width there plus t_clad / sin θ."""
+        th = math.radians(self.sidewall_deg)
+        return 0.5 * self.w_clad_base - (y - self.y_clad_slab) * math.cos(th) / math.sin(th)
+
+    def _clad_text(self):
+        if not self.has_shell:
+            return super()._clad_text()
+        return (f"conformal SiO2, {self.t_clad:.3f} µm thick on every LN face (top surface at "
+                f"y = {self.y_clad_top:+.3f} µm, {self.w_clad_top:.3f} µm wide; {self.y_clad_slab:+.3f} µm "
+                f"beside the ridge), air above")
+
+    # ---- mpbx shapes ----------------------------------------------------------------
+    def shapes(self, far=200.0):
+        """(shapes, minds) for ``smoothing_plan``: LN ridge, LN slab, then the AIR above the
+        coat as three convex pieces; the background is SiO2 (substrate + coat).
+
+        mpbx polygons are convex, and neither the SiO2 (substrate + coat) nor the air above it
+        is, so one of them has to be split. A seam between two pieces of one material is exact
+        (Kottke of two equal ε), but a pixel whose corners touch three SHAPES gets a plain
+        corner average ("multi" pixel). Splitting the air keeps every seam away from the LN: the
+        pieces beside the coat's sloped walls (from y_clad_slab up to y_clad_top) share only the
+        line y = y_clad_top beside the coat (an air / air seam) with the piece above, which
+        reaches the SiO2 only at the coat's outer top corners. The multi pixels are then the
+        ridge-base corners (as in RibGeometry) and one pixel at or right next to each of those
+        two coat corners.
+        Splitting the SiO2 instead (along the corner bisectors, or at y_clad_slab) puts a
+        SiO2 / SiO2 seam against the LN sidewall. That costs extra multi pixels on the
+        high-field sidewall, a ~4x less regular n_eff(dy) (worse Richardson extrapolation) and,
+        for 90° walls, an x-mirror asymmetry set by round-off."""
+        if not self.has_shell:
+            return super().shapes(far)
+        hcb, hct = 0.5 * self.w_clad_base, 0.5 * self.w_clad_top
+        yc, yt = self.y_clad_slab, self.y_clad_top
+        xf, y_hi = max(0.5 * far, hcb + 1.0), yt + 0.5 * far   # (xf > hcb: else the air quads fold over)
+        shapes = [Shp.Trapezoid([0.0, self.y_slab], self.w_base, self.etch_depth, math.radians(self.sidewall_deg))]
+        minds = [I_LN]
+        if self.t_slab > 0:
+            shapes.append(Shp.Cuboid.make([0.0, self.y0 + 0.5 * self.t_slab], [far, self.t_slab]))
+            minds.append(I_LN)
+        for s in (-1.0, 1.0):            # air beside the coat's sloped walls, y_clad_slab .. y_clad_top
+            shapes.append(Shp.Polygon.make(np.array([[s * hcb, s * xf, s * xf, s * hct],
+                                                     [yc, yc, yt, yt]])))
+        shapes.append(Shp.Cuboid.make([0.0, 0.5 * (yt + y_hi)], [far, y_hi - yt]))   # air above the coat
+        minds += [I_AIR, I_AIR, I_AIR, I_SIO2]       # the background = SiO2 (substrate + coat)
+        return tuple(shapes), tuple(minds)
+
+    # ---- outline / guidance cutoff (ln_mask / ln_fill are RibGeometry's: the LN is the same)
+    def outline(self, x_extent):
+        """Polylines [(x, y), ...] of the material boundaries inside ``x_extent`` (like the
+        ridge, the coat's outline overhangs a window narrower than the coat). A fully etched
+        ridge's base plane y0 is drawn only under the ridge: beside it, coat and substrate are
+        both SiO2."""
+        if not self.has_shell:
+            return super().outline(x_extent)
+        xa, xb = x_extent
+        hcb, hct = 0.5 * self.w_clad_base, 0.5 * self.w_clad_top
+        yc, yt = self.y_clad_slab, self.y_clad_top
+        x, y = [-hcb, -hct, hct, hcb], [yc, yt, yt, yc]          # cladding / air surface
+        if xa < -hcb:
+            x, y = [xa] + x, [yc] + y
+        if hcb < xb:
+            x, y = x + [xb], y + [yc]
+        return self._film_outline(xa, xb, substrate_line=self.t_slab > 0) + [(np.array(x), np.array(y))]
+
+    def cutoff_index(self, lam):
+        """Guidance cutoff n_eff at ``lam``: as RibGeometry.cutoff_index, but for a partial
+        etch the slab modes beside the ridge are those of the 4-layer stack SiO2 substrate |
+        LN slab | t_clad of SiO2 | air (``layered_slab_neff``), not of an SiO2-clad slab: a
+        thin coat leaves them well below that bound. Fully etched (the coat on the substrate
+        is just SiO2) or no shell: RibGeometry's cutoff."""
+        if not (self.has_shell and self.t_slab > 0):
+            return super().cutoff_index(lam)
+        n_sub = sio2_index(lam)
+        n_e, n_o = ln_indices(lam)
+        om = 1.0 / lam
+        stack = dict(t_layers=[self.t_slab, self.t_clad], n_below=n_sub, n_above=1.0, omega=om)
+        return max(n_sub,
+                   layered_slab_neff([n_e, n_sub], pol="TE", **stack),
+                   layered_slab_neff([n_o, n_sub], pol="TM", **stack))
+
+
+def _flag_set(v):
+    """True for a set toggle value. Unset: None, NaN / pd.NA (an empty pandas cell), 0 / False,
+    and the strings '', '0', 'false', 'no', 'none', 'nan' (any case). Other strings must read
+    as 'true' / 'yes' or as a number (nonzero = set). Bytes are read as text."""
+    if isinstance(v, (bytes, bytearray)):
+        v = bytes(v).decode()
+    if isinstance(v, str):
+        s = v.strip().lower()
+        if s in ("true", "yes"):
+            return True
+        if s in ("", "false", "no", "none", "nan"):
+            return False
+        try:
+            v = float(s)
+        except ValueError:
+            raise ValueError(f"cannot read the toggle value {v!r} (true / false / a number)") from None
+    try:
+        return v is not None and bool(v == v) and bool(v)
+    except TypeError:                    # pd.NA: comparisons and bool() raise -> missing = unset
+        return False
+
+
 def make_geometry(**params):
-    """RibGeometry or RibGeometryUndercut from keyword parameters: a CSV row, a ``--geom`` JSON
-    dict, or a result file's stored ``geometry`` (``as_dict()``). The toggle is ``t_undercut``:
-    missing / None / NaN / 0 -> RibGeometry; anything else -> RibGeometryUndercut, which raises
-    unless t_clad = 0 and etch_depth = t_ln (and t_undercut > 0).
+    """RibGeometry, RibGeometryUndercut or RibGeometryConformalClad from keyword parameters: a
+    CSV row, a ``--geom`` JSON dict, or a result file's stored ``geometry`` (``as_dict()``).
+
+    Toggles: ``conformal_clad`` set (true / nonzero) -> RibGeometryConformalClad, with its
+    defaults for missing parameters; a t_undercut alongside it must then be unset (0 / None /
+    NaN), as an undercut rib has no cladding. Otherwise ``t_undercut``: missing / None / NaN /
+    0 -> RibGeometry; anything else -> RibGeometryUndercut, which raises unless t_clad = 0 and
+    etch_depth = t_ln (and t_undercut > 0).
 
     Defaults: without a t_undercut key, missing parameters take RibGeometry's defaults (as
     before). With one (even 0), a missing etch_depth / t_clad takes the undercut rib's (full
     etch, air), so changing t_undercut between > 0 and 0 changes only the oxide etch."""
+    if _flag_set(params.pop("conformal_clad", None)):
+        t_uc = params.pop("t_undercut", None)
+        if _flag_set(t_uc):
+            raise ValueError(f"conformal_clad and t_undercut = {t_uc} exclude each other: an undercut rib "
+                             "has no cladding")
+        return RibGeometryConformalClad(**params)
     if "t_undercut" not in params:
         return RibGeometry(**params)
     t_uc = params.pop("t_undercut")
@@ -509,6 +795,21 @@ class RibDielectric:
                 warnings.warn(f"the window ({grid.Lx:g} x {grid.Ly:g} µm) cuts off the SiO2 pedestal "
                               f"({geom.w_pedestal:.3f} µm wide at y = {geom.y_sub:+.3f} µm): with periodic "
                               "boundaries the solver then sees a different structure. Enlarge the window.")
+        if getattr(geom, "has_shell", False):           # conformal coat: resolved on the sloped walls?
+            th = math.radians(geom.sidewall_deg)
+            dx = grid.Lx / grid.Nx
+            t_px = dx * math.sin(th) + dy * math.cos(th)    # a pixel's extent along the sidewall normal
+            if dy <= geom.t_clad < t_px:                # (below dy the warning above already fired)
+                warnings.warn(f"the conformal coat (t_clad = {geom.t_clad:.4f} µm) is thinner than a pixel "
+                              f"measured along the sidewall normal (dx·sinθ + dy·cosθ = {t_px:.4f} µm): sidewall "
+                              "pixels then hold LN and air together. With SiO2 too they get a plain corner "
+                              "average instead of Kottke smoothing; without it the coat is invisible there. "
+                              "Refine the grid (dx in particular).")
+            xs, ys = grid_coords(grid)
+            if 0.5 * geom.w_footprint >= min(-xs[0], xs[-1]) or geom.y_clad_top >= ys[-1]:
+                warnings.warn(f"the window ({grid.Lx:g} x {grid.Ly:g} µm) cuts off the conformal coat "
+                              f"({geom.w_footprint:.3f} µm wide, top at y = {geom.y_clad_top:+.3f} µm): with "
+                              "periodic boundaries the solver then sees a different structure. Enlarge the window.")
 
     def at(self, lam):
         lo, hi = LAM_RANGE
@@ -549,9 +850,11 @@ def plot_index_map(geom: RibGeometry, grid, lam=1.55, diel: RibDielectric | None
     (a) n_xx = sqrt(ε_xx), the index seen by TE (crystal Z), full window
     (b) n_yy = sqrt(ε_yy), the index seen by TM (crystal X), zoomed on the core region
     (c) zoom on the right sidewall, pixel by pixel: shows the sub-pixel (Kottke) smoothing
-        (undercut rib: on the corner where the LN, the SiO2 pedestal and air meet)
+        (undercut rib: on the corner where the LN, the SiO2 pedestal and air meet;
+        conformal cladding: the sidewall with the coat and its corners)
     (d) line cuts through the ridge: horizontal at mid-ridge height and vertical at x = 0
-        (undercut rib: also horizontal at mid-pedestal height)
+        (undercut rib: also horizontal at mid-pedestal height; conformal cladding: the
+        horizontal cut is half way between the coat's surface beside the ridge and the ridge top)
     """
 
     diel = diel or RibDielectric(geom, grid)
@@ -568,8 +871,10 @@ def plot_index_map(geom: RibGeometry, grid, lam=1.55, diel: RibDielectric | None
     # (a) full window: where the waveguide sits in the window
     # (b) core region: TM index map with the outline
     undercut = geom.y_sub < geom.y0                     # RibGeometryUndercut with t_undercut > 0
+    shell = getattr(geom, "has_shell", False)           # RibGeometryConformalClad with a SiO2 coat
     half_x = 0.5 * geom.w_footprint + 0.6
-    core = ((max(-half_x, xe[0]), min(half_x, xe[-1])), (max(geom.y_sub - 0.5, ye[0]), min(geom.y_top + 0.5, ye[-1])))
+    y_core_top = geom.y_clad_top if shell else geom.y_top
+    core = ((max(-half_x, xe[0]), min(half_x, xe[-1])), (max(geom.y_sub - 0.5, ye[0]), min(y_core_top + 0.5, ye[-1])))
     for cell, n, title, lims in (
             (gs[0, 0], n_xx, f"(a) $n_{{xx}}$ (TE, crystal Z), full window: LN n_e = {n_e:.4f}", None),
             (gs[0, 1], n_yy, f"(b) $n_{{yy}}$ (TM, crystal X), core: LN n_o = {n_o:.4f}", core)):
@@ -586,10 +891,14 @@ def plot_index_map(geom: RibGeometry, grid, lam=1.55, diel: RibDielectric | None
     if zoom is None:
         if undercut:                                    # LN / SiO2 pedestal / air corner
             xc, yc = 0.5 * geom.w_base, geom.y0
+        elif shell:                                     # LN sidewall + the coat around it, both corners
+            xc, yc = 0.25 * (geom.w_top + geom.w_clad_base), 0.5 * (geom.y_slab + geom.y_clad_top)
         else:
             xc = 0.25 * (geom.w_top + geom.w_base) if geom.etch_depth > 0 else 0.0
             yc = 0.5 * (geom.y0 + geom.y_top)
         half = max(0.6 * geom.t_ln, 8 * grid.Lx / grid.Nx)
+        if shell:
+            half = max(half, 0.5 * (geom.y_clad_top - geom.y_slab) + 0.06)
         zoom = ((xc - half, xc + half), (yc - half, yc + half))
     im = ax.pcolormesh(xe, ye, n_xx.T, cmap="Greys", vmin=vmin, vmax=vmax, shading="flat",
                        edgecolors="#c3c2b7", linewidth=0.2)
@@ -603,11 +912,14 @@ def plot_index_map(geom: RibGeometry, grid, lam=1.55, diel: RibDielectric | None
     sub = gs[1, 1].subgridspec(3 if undercut else 2, 1)
     ax_h, ax_v = fig.add_subplot(sub[0]), fig.add_subplot(sub[-1])
     y_mid = 0.5 * (geom.y_slab + geom.y_top) if geom.etch_depth > 0 else 0.5 * (geom.y0 + geom.y_top)
+    if shell and geom.y_clad_slab < geom.y_top:         # through the coat's free sidewall (not on its base)
+        y_mid = 0.5 * (geom.y_clad_slab + geom.y_top)
     jy = int(np.argmin(np.abs(ys - y_mid)))
     ix = int(np.argmin(np.abs(xs)))
-    cuts = [(ax_h, xs, n_xx[:, jy], n_yy[:, jy], f"x [µm]  (cut at y = {ys[jy]:+.3f} µm)",
-             [-0.5 * geom.w_top, 0.5 * geom.w_top, -0.5 * geom.w_base, 0.5 * geom.w_base]
-             if geom.etch_depth > 0 else []),
+    h_bounds = [-0.5 * geom.w_top, 0.5 * geom.w_top, -0.5 * geom.w_base, 0.5 * geom.w_base] if geom.etch_depth > 0 else []
+    if shell and ys[jy] >= geom.y_clad_slab:            # the conformal coat's outer surface
+        h_bounds += [-geom.shell_half_width(ys[jy]), geom.shell_half_width(ys[jy])]
+    cuts = [(ax_h, xs, n_xx[:, jy], n_yy[:, jy], f"x [µm]  (cut at y = {ys[jy]:+.3f} µm)", h_bounds),
             (ax_v, ys, n_xx[ix, :], n_yy[ix, :], f"y [µm]  (cut at x = {xs[ix]:+.3f} µm)",
              [geom.y0, geom.y_slab, geom.y_top] +
              ([geom.y_clad_top] if not geom.fully_clad and geom.t_clad > 0 else []) +

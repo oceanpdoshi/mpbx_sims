@@ -71,6 +71,9 @@ def build_geometry_table(sweep_dirs, index=("t_LN_nm", "W_wg_nm")):
 
     Columns: t_LN_nm, W_wg_nm, etch_depth_nm, sidewall_deg (from horizontal), t_clad_nm (0 = air),
              t_undercut_nm (only for sweeps with undercut ribs: depth of the SiO2 etch below the LN, 0 = regular rib),
+             conformal_clad (only for sweeps with conformal coats: True = SiO2 t_clad thick on every LN face, air
+             above; False = planar t_clad). A sweep over coat thicknesses needs t_clad_nm in `index`, e.g.
+             index=("t_LN_nm", "W_wg_nm", "t_clad_nm"),
              fpath_tracks (<name>_tracks.csv: tracked TE00 ... TM30 branches vs. lambda),
              fpath_modes  (<name>_modes.csv: every solved mode vs. lambda),
     minus the ones moved into the index.
@@ -93,6 +96,8 @@ def build_geometry_table(sweep_dirs, index=("t_LN_nm", "W_wg_nm")):
         }
         if "t_undercut" in summary:  # empty / 0 = a regular rib
             cols["t_undercut_nm"] = um_to_nm(summary["t_undercut"].fillna(0))
+        if "conformal_clad" in summary:  # empty / 0 = planar cladding
+            cols["conformal_clad"] = summary["conformal_clad"].fillna(0).astype(bool)
         cols["fpath_tracks"] = [os.path.join(sweep_dir, n, f"{n}_tracks.csv") for n in summary["name"]]
         cols["fpath_modes"] = [os.path.join(sweep_dir, n, f"{n}_modes.csv") for n in summary["name"]]
         parts.append(pd.DataFrame(cols))

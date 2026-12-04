@@ -5,6 +5,8 @@ one set of result files per geometry.
     python run_geometry.py --out OUT --geom '{"w_top": 1.6, "t_clad": 0}'
     python run_geometry.py --out OUT --geom '{"w_top": 1.0, "sidewall_deg": 70, "t_clad": 0, "t_undercut": 1.0}'
                                     an undercut rib (t_undercut > 0: SiO2 etched 1 µm below the LN)
+    python run_geometry.py --out OUT --geom '{"t_ln": 0.6, "etch_depth": 0.4, "t_clad": 0.2, "conformal_clad": true}'
+                                    a conformal SiO2 coat 0.2 µm thick on every LN face, air above
     python run_geometry.py --out OUT --geom-csv geometries.csv --row 3          one row (0-based)
     python run_geometry.py --out OUT --geom-csv geometries.csv --task 2 --n-tasks 10
                                     rows 2, 12, 22, ... (one task of a multi-geometry sweep)
@@ -74,6 +76,43 @@ GEOM_KEYS = ("t_ln", "etch_depth", "w_top", "sidewall_deg", "t_clad")
 # below the LN at the sidewall angle; needs t_clad = 0 and etch_depth = t_ln). A plan's geometry holds
 # it only for an undercut rib, so regular-rib plans (and the runs they resume) are unchanged.
 UNDERCUT_KEY = "t_undercut"
+# Optional geometry key / CSV column, the cladding-profile toggle (tfln_rib.make_geometry): missing,
+# empty, 0 or false -> planar cladding (t_clad: SiO2 top surface above the ridge top); true / 1 ->
+# CONFORMAL cladding (RibGeometryConformalClad: SiO2 t_clad thick on every LN face, air above; needs
+# t_undercut unset). A conformal coat with t_clad = 0 or inf, or on an unetched film, is the planar
+# structure, so it is planned as one (planar name). A plan's geometry holds the key only for a
+# conformal rib, so the other plans (and the runs they resume) are unchanged.
+CONFORMAL_KEY = "conformal_clad"
+
+
+def _conformal_requested(v):
+    """True if a conformal_clad value asks for the conformal class: as tfln_rib._flag_set reads it
+    (true / yes / nonzero; '' / 0 / false / no / none / NaN = unset), without importing JAX. An
+    unreadable value raises SystemExit rather than being guessed."""
+    if v is None:
+        return False
+    if isinstance(v, (bytes, bytearray)):
+        v = bytes(v).decode()
+    if isinstance(v, str):
+        s = v.strip().lower()
+        if s in ("true", "yes"):
+            return True
+        if s in ("", "false", "no", "none", "nan"):
+            return False
+        try:
+            v = float(s)
+        except ValueError:
+            raise SystemExit(f"{CONFORMAL_KEY} = {v!r}: expected true / false / 1 / 0 (or empty)") from None
+    try:
+        return bool(v == v) and bool(v)
+    except TypeError:                            # pd.NA: missing = unset
+        return False
+
+
+def _has_conformal_shell(g):
+    """True if a conformal coat on geometry dict ``g`` differs from the planar cladding (as
+    RibGeometryConformalClad.has_shell): a ridge (etch_depth > 0) and 0 < t_clad < inf."""
+    return g["etch_depth"] > 0 and 0 < g["t_clad"] < math.inf
 
 
 # --------------------------------------------------------------------------------------
@@ -90,22 +129,35 @@ def geometry_name(g):
     clad = "SiO2" if math.isinf(g["t_clad"]) else ("air" if g["t_clad"] == 0 else f"{_fmt_nm(g['t_clad'])}nmSiO2")
     uc = g.get(UNDERCUT_KEY) or 0
     return (f"tLN{_fmt_nm(g['t_ln'])}_etch{_fmt_nm(g['etch_depth'])}_w{_fmt_nm(g['w_top'])}"
-            f"_sw{g['sidewall_deg']:g}_clad{clad}" + (f"_undercut{_fmt_nm(uc)}" if uc else ""))
+            f"_sw{g['sidewall_deg']:g}_clad{clad}" + (f"_undercut{_fmt_nm(uc)}" if uc else "")
+            + ("_conformal" if g.get(CONFORMAL_KEY) else ""))
 
 
 def plan_geometry(params):
     """The geometry dict a plan stores (and result files compare against): GEOM_KEYS, plus
-    t_undercut only for an undercut rib. ``params``: e.g. a geometry's ``as_dict()``."""
+    t_undercut only for an undercut rib and conformal_clad (True) only for a conformal rib with a
+    coat (``_has_conformal_shell``). ``params``: e.g. a geometry's ``as_dict()``."""
     g = {k: params[k] for k in GEOM_KEYS}
     if params.get(UNDERCUT_KEY):
         g[UNDERCUT_KEY] = params[UNDERCUT_KEY]
+    if _conformal_requested(params.get(CONFORMAL_KEY)):
+        if g.get(UNDERCUT_KEY):
+            raise SystemExit(f"{CONFORMAL_KEY} and {UNDERCUT_KEY} = {g[UNDERCUT_KEY]} exclude each other: "
+                             "an undercut rib has no cladding")
+        if _has_conformal_shell(g):
+            g[CONFORMAL_KEY] = True
     return g
 
 
 def geometry_kind(g):
-    """'rib' or 'undercut rib (...)' for a plan geometry dict (log lines, submit scripts)."""
+    """'rib', 'undercut rib (...)' or 'conformal-clad rib (...)' for a plan geometry dict (log
+    lines, submit scripts)."""
     uc = g.get(UNDERCUT_KEY) or 0
-    return f"undercut rib (SiO2 etched {uc:g} µm below the LN, no cladding)" if uc else "rib"
+    if uc:
+        return f"undercut rib (SiO2 etched {uc:g} µm below the LN, no cladding)"
+    if g.get(CONFORMAL_KEY):
+        return f"conformal-clad rib (SiO2 {g['t_clad']:g} µm thick on every LN face, air above)"
+    return "rib"
 
 
 def _undercut_row(g, uc_cell):
@@ -132,8 +184,9 @@ def _undercut_row(g, uc_cell):
 def read_geometry_csv(path):
     """Rows of a geometry list: columns t_ln, etch_depth, w_top, sidewall_deg, t_clad [µm, deg]
     (t_clad: inf = fully clad, 0 = air), optional 'name', optional 't_undercut' [µm] (empty or 0 =
-    regular rib; > 0 = undercut rib, see UNDERCUT_KEY). Blank lines and lines starting with
-    # are ignored."""
+    regular rib; > 0 = undercut rib, see UNDERCUT_KEY), optional 'conformal_clad' (empty / 0 /
+    false = planar cladding; 1 / true = conformal coat t_clad thick, see CONFORMAL_KEY). Blank
+    lines and lines starting with # are ignored."""
     try:
         with open(path, newline="", encoding="utf-8-sig") as f:          # utf-8-sig: also a BOM from Excel
             raw = f.read()
@@ -154,6 +207,12 @@ def read_geometry_csv(path):
         err = _undercut_row(g, r.get(UNDERCUT_KEY))
         if err:
             raise SystemExit(f"{path}, data row {i}: {err}")
+        if _conformal_requested(r.get(CONFORMAL_KEY)):
+            if g.get(UNDERCUT_KEY):
+                raise SystemExit(f"{path}, data row {i}: {CONFORMAL_KEY} and {UNDERCUT_KEY} > 0 exclude each "
+                                 "other (an undercut rib has no cladding)")
+            if _has_conformal_shell(g):          # else the planar structure: planned (and named) as one
+                g[CONFORMAL_KEY] = True
         rows.append(dict(name=r.get("name") or geometry_name(g), geometry=g))
     names = [r["name"] for r in rows]
     dup = sorted({n for n in names if names.count(n) > 1})
@@ -208,7 +267,8 @@ def chunk_grid(chunk, geom):
     """Pixel counts of a chunk for a geometry: the chunk's window rounded to FFT-friendly counts,
     enlarged if it leaves less than MIN_MARGIN·λ_max of cladding beside / above / below the guide.
     An undercut rib's SiO2 pedestal must also end MIN_UNDERCUT_MARGIN inside the window (substrate
-    below it, air beside it); the window stays centered on the LN film.
+    below it, air beside it), and a conformal coat MIN_COAT_MARGIN inside it (air above and beside
+    it); the window stays centered on the LN film.
     With FIT_DY_TO_FILM, dy is the chunk's dy adjusted to fit the film (``film_dy``)."""
     margin = C.MIN_MARGIN * chunk.lam_max
     need_x = geom.w_base + 2 * margin
@@ -216,6 +276,9 @@ def chunk_grid(chunk, geom):
     if geom.y_sub < geom.y0:                                  # undercut rib (RibGeometryUndercut)
         need_x = max(need_x, geom.w_footprint + 2 * C.MIN_UNDERCUT_MARGIN)
         need_y = max(need_y, geom.t_ln + 2 * (geom.y0 - geom.y_sub + C.MIN_UNDERCUT_MARGIN))
+    if getattr(geom, "has_shell", False):                     # conformal coat (RibGeometryConformalClad)
+        need_x = max(need_x, geom.w_footprint + 2 * C.MIN_COAT_MARGIN)
+        need_y = max(need_y, geom.t_ln + 2 * (geom.t_clad + C.MIN_COAT_MARGIN))
     dy = film_dy(chunk.dy, geom) if C.FIT_DY_TO_FILM else chunk.dy
     out = {}
     for ax, L, d, need, odd in (("x", chunk.Lx, chunk.dx, need_x, C.USE_PARITY),
@@ -233,15 +296,25 @@ def layer_warnings(geom, grid):
     """The film interfaces sit at the same sub-pixel position only if every horizontal layer is a
     whole number of pixels thick (README §2.2); otherwise the error is less regular (not larger
     on average). ``grid`` is a chunk_grid result. The cladding's top surface is only checked when
-    it lies inside the window."""
+    it lies inside the window. A conformal coat must also be resolved on the sloped sidewalls (more
+    than one pixel thick along their normal, as RibDielectric warns at solve time)."""
     dy, w = grid["dy"], []
+    shell = getattr(geom, "has_shell", False)
     clad_in = geom.t_clad < math.inf and 0.5 * geom.t_ln + geom.t_clad < 0.5 * grid["Ly"]
     for name, t, check in (("t_ln", geom.t_ln, True), ("slab", geom.t_slab, True),
                            ("t_clad", geom.t_clad, clad_in),
                            ("t_undercut", getattr(geom, "t_undercut", 0.0), True)):
         if check and 0 < t < math.inf and abs(t / dy - round(t / dy)) > 1e-6:
             w.append(f"{name} = {t:.6g} µm is not a multiple of dy = {1e3 * dy:.3f} nm"
-                     + (" (cladding top surface: matters only where the mode reaches it)" if name == "t_clad" else ""))
+                     + ("" if name != "t_clad" else
+                        " (conformal coat: its surfaces above and beside the ridge)" if shell else
+                        " (cladding top surface: matters only where the mode reaches it)"))
+    if shell:
+        th = math.radians(geom.sidewall_deg)
+        t_px = grid["dx"] * math.sin(th) + dy * math.cos(th)
+        if geom.t_clad < t_px:
+            w.append(f"conformal coat t_clad = {geom.t_clad:.6g} µm is thinner than a pixel along the sidewall "
+                     f"normal (dx·sinθ + dy·cosθ = {1e3 * t_px:.3f} nm): not resolved on the sidewalls")
     return w
 
 
@@ -295,7 +368,9 @@ def geometry_plan(entry, chunks, step, fields, only=None):
                 plan["warnings"].append(f"{c.name}: window enlarged in {ax} to {g[f'L{ax}']:.3f} µm "
                                         f"(MIN_MARGIN = {C.MIN_MARGIN} x λ_max of cladding around the guide"
                                         + (f"; undercut rib: pedestal + MIN_UNDERCUT_MARGIN = {C.MIN_UNDERCUT_MARGIN} µm"
-                                           if geom.y_sub < geom.y0 else "") + ")")
+                                           if geom.y_sub < geom.y0 else "")
+                                        + (f"; conformal coat + MIN_COAT_MARGIN = {C.MIN_COAT_MARGIN} µm"
+                                           if getattr(geom, "has_shell", False) else "") + ")")
         for msg in layer_warnings(geom, g):
             layer.setdefault(msg, []).append(c.name.split("_")[0])
     plan["warnings"] += [f"{'all chunks' if len(n) == len(chunks) else ', '.join(n)}: {msg}"
@@ -630,7 +705,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", required=True, help="output folder (one sub-folder per geometry)")
     ap.add_argument("--geom", default="{}", help="JSON dict of RibGeometry parameters (default geometry otherwise); "
-                    "t_undercut > 0 makes it an undercut rib (RibGeometryUndercut)")
+                    "t_undercut > 0 makes it an undercut rib (RibGeometryUndercut), conformal_clad true a "
+                    "conformal SiO2 coat t_clad thick (RibGeometryConformalClad)")
     ap.add_argument("--name", default=None, help="name of the --geom geometry (default: built from its parameters)")
     ap.add_argument("--geom-csv", default=None, help="CSV geometry list (see geometries_example.csv)")
     ap.add_argument("--row", type=int, default=None, help="0-based row of --geom-csv")

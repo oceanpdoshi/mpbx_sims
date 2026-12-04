@@ -11,10 +11,15 @@
 7. an unetched film (exact answer: 3-layer slab) at the production pitch/alignment
 8. undercut rib (RibGeometryUndercut): make_geometry toggle and its checks, t_undercut = 0 == the
    air-clad rib, ridge / pedestal areas and indices of the smoothed ε, the undercut lowers n_eff
+9. conformal cladding (RibGeometryConformalClad): multilayer slab cutoff vs slab_neff, make_geometry
+   toggle, t_clad 0 / inf / unetched == RibGeometry, coat area and indices of the smoothed ε, multi
+   pixels only at corners, x-mirror symmetry, thin-coat warning, n_eff ordered air < conformal <
+   fully clad, HDF5 round trip
 """
 import os
 import sys
 import tempfile
+import warnings
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)                        # utils/, geometry_gen/ (HERE: tfln_modes, tfln_plots)
@@ -221,6 +226,153 @@ with tempfile.TemporaryDirectory() as tmp:
     back = M.ModeSweep.load(sw_u.save(os.path.join(tmp, "u.h5")))
     check("undercut rib: HDF5 round trip keeps the geometry", back.geometry == sw_u.geometry
           and isinstance(back.geometry, R.RibGeometryUndercut), back.geometry.describe()[:60])
+
+# 9 -------------------------------------------------------------------------------------
+# Conformal cladding (RibGeometryConformalClad): SiO2 t_clad thick on every LN face, air above.
+# Multilayer slab cutoff: one layer == mpbjax slab_neff; the 4-layer stack's limits.
+n_s = R.sio2_index(1.55)
+n_e, n_o = R.ln_indices(1.55)
+errs = [abs(R.layered_slab_neff([n_c], [t], n_s, n_a, 1 / lam, pol=p) - float(slab_neff(n_c, n_s, n_a, t, 1 / lam, pol=p)))
+        for lam in (0.6, 1.55, 2.0) for t in (0.1, 0.2, 0.6) for n_a in (1.0, n_s)
+        for p, n_c in (("TE", n_e), ("TM", n_o))]
+check("layered_slab_neff, one layer == mpbjax slab_neff (TE / TM, air / SiO2 above)", max(errs) < 1e-10,
+      f"max |Δ| = {max(errs):.1e} over {len(errs)} cases")
+lim = {p: (R.layered_slab_neff([n_c, n_s], [0.2, 0.0], n_s, 1.0, 1 / 1.55, pol=p),
+           float(slab_neff(n_c, n_s, 1.0, 0.2, 1 / 1.55, pol=p)),
+           R.layered_slab_neff([n_c, n_s], [0.2, 1e3], n_s, 1.0, 1 / 1.55, pol=p),   # (cosh would overflow)
+           float(slab_neff(n_c, n_s, n_s, 0.2, 1 / 1.55, pol=p)),
+           R.layered_slab_neff([n_c, n_s], [0.2, 0.2], n_s, 1.0, 1 / 1.55, pol=p))
+       for p, n_c in (("TE", n_e), ("TM", n_o))}
+check("4-layer slab: t_clad 0 -> air-clad slab, 1 mm -> SiO2-clad slab, 0.2 µm in between",
+      all(abs(a - b) < 1e-10 and abs(c - d) < 1e-10 and b < e < d for a, b, c, d, e in lim.values()),
+      "; ".join(f"{p}: {v[1]:.5f} < {v[4]:.5f} < {v[3]:.5f}" for p, v in lim.items()))
+
+cc = R.RibGeometryConformalClad(t_ln=0.6, etch_depth=0.4, w_top=1.2, sidewall_deg=70, t_clad=0.2)
+kinds = [type(R.make_geometry(**p)).__name__ for p in (
+    dict(t_clad=0.2, conformal_clad=True), dict(t_clad=0.2, conformal_clad=np.True_),
+    dict(t_clad=0.2, conformal_clad=1.0), dict(t_clad=0.2, conformal_clad="true"),
+    dict(t_clad=0.2, conformal_clad=False), dict(t_clad=0.2, conformal_clad=float("nan")),
+    dict(t_clad=0.2, conformal_clad=None), dict(t_clad=0.2, conformal_clad="False"),
+    dict(t_clad=0.2, conformal_clad="0"), dict(t_clad=0.2, conformal_clad=True, t_undercut=0.0))]
+rt = R.make_geometry(**cc.as_dict())
+via_np = R.make_geometry(t_clad=0.2, conformal_clad=np.True_)
+check("make_geometry toggle (true / np.True_ / 1 / 'true' | False / NaN / None / 'False' / '0' | with t_undercut 0)",
+      kinds == ["RibGeometryConformalClad"] * 4 + ["RibGeometry"] * 5 + ["RibGeometryConformalClad"]
+      and rt == cc and type(rt) is R.RibGeometryConformalClad
+      and type(via_np.as_dict()["conformal_clad"]) is bool and R.RibGeometry(t_clad=0.2) != via_np,
+      str(kinds))
+bad = []
+for mk in (lambda: R.make_geometry(t_ln=0.4, t_clad=0.0, conformal_clad=True, t_undercut=1.0),
+           lambda: R.RibGeometryConformalClad(conformal_clad=False),
+           lambda: R.RibGeometryConformalClad(conformal_clad=float("nan")),
+           lambda: R.RibGeometryConformalClad(t_clad=-0.1),
+           lambda: R.make_geometry(conformal_clad="maybe")):
+    try:
+        mk()
+        bad.append(mk)
+    except ValueError:
+        pass
+check("RibGeometryConformalClad rejects t_undercut > 0, conformal_clad False / NaN, t_clad < 0, a bad toggle",
+      not bad, f"{len(bad)} accepted")
+
+grid = R.make_grid(6.0, 6.0, 0.025)
+same = []
+for kw in (dict(t_clad=0.0), dict(t_clad=np.inf), dict(etch_depth=0.0, t_clad=0.3)):
+    base = dict(t_ln=0.6, etch_depth=0.4, w_top=1.2, sidewall_deg=70)
+    base.update(kw)
+    dc = R.RibDielectric(R.RibGeometryConformalClad(**base), grid).at(1.0)["eps"]
+    dp = R.RibDielectric(R.RibGeometry(**base), grid).at(1.0)["eps"]
+    same.append(np.array_equal(dc, dp))
+check("conformal t_clad = 0 / inf / unetched film give exactly RibGeometry's ε", all(same), str(same))
+
+for name, gc in (("partial etch", cc), ("full etch", cc.replace(etch_depth=0.6)),
+                 ("vertical walls", cc.replace(sidewall_deg=90.0, t_clad=0.15)),
+                 ("t_clad > etch depth", cc.replace(t_clad=0.5))):
+    ga = R.align_to_grid(gc, grid, frac=1 / 3, warn=False)
+    diel_c = R.RibDielectric(ga, grid)
+    d = diel_c.at(1.0)
+    xs, ys = R.grid_coords(grid)
+    dx, dy = grid.Lx / grid.Nx, grid.Ly / grid.Ny
+    e_s = R.sio2_index(1.0) ** 2
+    n_e1, n_o1 = R.ln_indices(1.0)
+    ezz = d["eps"][2, 2]                # tangential to every interface: the area-weighted mean
+    # rows strictly between the coat's surface beside the ridge and its top: LN (ridge, up to
+    # y_top), SiO2 (coat) and air only; the coat's outer width is linear in y.
+    rows = np.flatnonzero((ys - dy / 2 > ga.y_clad_slab + 1e-9) & (ys + dy / 2 < ga.y_clad_top - 1e-9))
+    y_a, y_b = ys[rows[0]] - dy / 2, ys[rows[-1]] + dy / 2
+
+    def w_ln(y):
+        return np.clip(ga.w_base + (ga.w_top - ga.w_base) * (y - ga.y_slab) / ga.etch_depth, 0, None) * (y < ga.y_top)
+
+    yy = np.linspace(y_a, y_b, 20001)
+    w_sh = 2 * ga.shell_half_width(yy)
+    exact = np.trapezoid((n_o1 ** 2 - 1) * w_ln(yy) + (e_s - 1) * (w_sh - w_ln(yy)), yy)
+    got = ((ezz[:, rows] - 1.0).sum()) * dx * dy
+    n_multi = int((np.asarray(diel_c.plan.kind) == 3).sum())
+    n_corner = 2 * ((ga.t_slab > 0) + 1)    # ridge-base corners (if a slab) + the coat's two top corners
+    check(f"conformal ({name}): ε_zz-weighted LN + coat area over {len(rows)} rows; multi pixels only at corners",
+          abs(got - exact) < 2e-3 * exact and n_multi <= n_corner,
+          f"{got:.6f} vs {exact:.6f} µm²; {n_multi} multi pixels (<= {n_corner})")
+
+ga = R.align_to_grid(cc, grid, frac=1 / 3, warn=False)
+d = R.RibDielectric(ga, grid).at(1.0)
+xs, ys = R.grid_coords(grid)
+n_e1, n_o1 = R.ln_indices(1.0)
+n_s1 = R.sio2_index(1.0)
+th = np.radians(ga.sidewall_deg)
+y_side = 0.5 * (ga.y_clad_slab + ga.y_top)
+x_ln_side = 0.5 * ga.w_base - (y_side - ga.y_slab) / np.tan(th)
+pts = {"LN n_xx = n_e": (n_at(0, 0.5 * (ga.y0 + ga.y_top), 0), n_e1),
+       "coat on top": (n_at(0, ga.y_top + 0.5 * ga.t_clad, 0), n_s1),
+       "coat on the sidewall": (n_at(x_ln_side + 0.5 * ga.t_clad / np.sin(th), y_side, 0), n_s1),
+       "coat on the slab": (n_at(2.5, ga.y_slab + 0.5 * ga.t_clad, 0), n_s1),
+       "air above the coat": (n_at(0, ga.y_clad_top + 0.2, 0), 1.0),
+       "air beside the coat": (n_at(ga.shell_half_width(y_side) + 0.2, y_side, 0), 1.0)}
+check("conformal: index at sample points", all(abs(a - b) < 1e-12 for a, b in pts.values()),
+      "; ".join(f"{k}: {a:.4f}" for k, (a, b) in pts.items()))
+# x-mirror symmetry of the smoothed ε, incl. 90° walls with the corners on the pixel lattice (a
+# 45° SiO2 seam through pixel corners used to make it round-off dependent). Mirror of pixel i: N - i.
+asym = []
+for gc, dd, frac in ((cc, 0.025, 1 / 3), (cc.replace(sidewall_deg=90.0), 0.05, 0.0),
+                     (cc.replace(sidewall_deg=90.0, t_clad=0.5), 0.05, 0.0)):
+    g_m = R.make_grid(4.0, 4.0, dd)
+    e_m = R.RibDielectric(R.align_to_grid(gc, g_m, frac=frac, warn=False), g_m).at(1.0)["eps"]
+    mir = (g_m.Nx - np.arange(g_m.Nx)) % g_m.Nx
+    asym.append(max(float(np.abs(e_m[i, i] - e_m[i, i][mir]).max()) for i in range(3)))
+check("conformal: smoothed ε is x-mirror symmetric (70°; 90° with lattice-aligned corners)",
+      max(asym) < 1e-12, f"max |Δε| = {max(asym):.1e}")
+# the sidewall-coat resolution warning: t_clad between dy and dx·sinθ + dy·cosθ
+g_w = R.make_grid(4.0, 3.0, 0.025, 0.0125)                    # production-like dx > dy
+with warnings.catch_warnings(record=True) as w_thin:
+    warnings.simplefilter("always")
+    R.RibDielectric(cc.replace(t_clad=0.02), g_w)
+with warnings.catch_warnings(record=True) as w_ok:
+    warnings.simplefilter("always")
+    R.RibDielectric(cc.replace(t_clad=0.05), g_w)
+check("conformal: warns when the coat is thinner than a pixel along the sidewall normal",
+      any("sidewall normal" in str(x.message) for x in w_thin) and not w_ok,
+      f"{len(w_thin)} warning(s) at t_clad = 0.02 µm, {len(w_ok)} at 0.05 µm")
+
+grid = R.make_grid(6.0, 6.0, 0.05)
+neff = {}
+for label, g in (("air", R.RibGeometry(t_ln=0.6, etch_depth=0.4, w_top=1.2, sidewall_deg=70, t_clad=0.0)),
+                 ("conformal", cc),
+                 ("fully clad", R.RibGeometry(t_ln=0.6, etch_depth=0.4, w_top=1.2, sidewall_deg=70, t_clad=np.inf))):
+    sw_c, _ = M.solve_wavelength(R.RibDielectric(R.align_to_grid(g, grid, frac=1 / 3, warn=False), grid), 1.55, st)
+    pick = {p: int(np.flatnonzero((sw_c.te_frac[0] >= 0.5) == (p == "TE"))[0]) for p in ("TE", "TM")}
+    neff[label] = {p: float(sw_c.neff[0, j]) for p, j in pick.items()}
+    if label == "conformal":
+        ok = all(sw_c.guided[0, j] and sw_c.converged[0, j] for j in pick.values())
+        check("conformal: TE00 / TM00 guided + converged at 1.55 µm", ok,
+              f"n_eff TE {neff[label]['TE']:.5f}, TM {neff[label]['TM']:.5f} (cutoff {sw_c.n_cutoff[0]:.4f})")
+        with tempfile.TemporaryDirectory() as tmp:
+            back = M.ModeSweep.load(sw_c.save(os.path.join(tmp, "c.h5")))
+            check("conformal: HDF5 round trip keeps the geometry", back.geometry == sw_c.geometry
+                  and isinstance(back.geometry, R.RibGeometryConformalClad), back.geometry.describe()[:60])
+check("n_eff: air clad < conformal SiO2 < fully clad (SiO2 replacing air raises it)",
+      all(neff["air"][p] < neff["conformal"][p] < neff["fully clad"][p] for p in ("TE", "TM")),
+      "; ".join(f"{p}: {neff['air'][p]:.5f} < {neff['conformal'][p]:.5f} < {neff['fully clad'][p]:.5f}"
+                for p in ("TE", "TM")))
 
 print("\nALL CHECKS PASSED" if ok_all else "\nSOME CHECKS FAILED")
 sys.exit(0 if ok_all else 1)

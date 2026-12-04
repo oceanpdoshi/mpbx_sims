@@ -20,8 +20,11 @@ T_CLAD=1.350            # inf = SiO2 everywhere above, 0 = air, else planar SiO2
 T_UNDERCUT=0            # RIB TYPE: 0 = regular rib (LN on a flat SiO2 substrate). > 0 = UNDERCUT rib: the SiO2
                         # is etched this deep [µm] below the LN at SIDEWALL_DEG, leaving a SiO2 pedestal with air
                         # around it; needs T_CLAD=0 and ETCH_DEPTH=T_LN (checked before anything is submitted)
+CONFORMAL_CLAD=0        # CLADDING PROFILE: 0 = planar (T_CLAD above the ridge top, as above). 1 = a CONFORMAL SiO2
+                        # coat T_CLAD thick on every LN face (top, sidewalls, slab), air above; needs T_UNDERCUT=0
 GEOM_NAME=""            # empty = built from the parameters (tLN400_etch400_w1800_sw73_cladSiO2; an undercut
-                        # rib gets _undercut<nm>, e.g. tLN400_etch400_w1000_sw70_cladair_undercut1000)
+                        # rib gets _undercut<nm>, e.g. tLN400_etch400_w1000_sw70_cladair_undercut1000; a
+                        # conformal coat gets _conformal, e.g. tLN600_etch400_w1200_sw70_clad200nmSiO2_conformal)
 FIELDS=all              # all | none   (E fields: ~3 GB per geometry, README §5)
 CPUS=48                 # cores for this task (48 = one full node)
 CORES_PER_WORKER=1      # cores per mode-solver process (README §3; check with submit_benchmark.sh)
@@ -61,9 +64,10 @@ else
     GEOM_CSV="$(mktemp)"                                   # checked before a run folder is made
     trap 'rm -f "$GEOM_CSV"' EXIT
     {
-        echo "# geometry of this run (µm, degrees; t_undercut: 0 = regular rib, > 0 = undercut rib)"
-        echo "name,t_ln,etch_depth,w_top,sidewall_deg,t_clad,t_undercut"
-        echo "$GEOM_NAME,$T_LN,$ETCH_DEPTH,$W_TOP,$SIDEWALL_DEG,$T_CLAD,$T_UNDERCUT"
+        echo "# geometry of this run (µm, degrees; t_undercut: 0 = regular rib, > 0 = undercut rib;"
+        echo "# conformal_clad: 0 = planar t_clad, 1 = conformal SiO2 coat t_clad thick)"
+        echo "name,t_ln,etch_depth,w_top,sidewall_deg,t_clad,t_undercut,conformal_clad"
+        echo "$GEOM_NAME,$T_LN,$ETCH_DEPTH,$W_TOP,$SIDEWALL_DEG,$T_CLAD,$T_UNDERCUT,$CONFORMAL_CLAD"
     } > "$GEOM_CSV"
     check_geometry_csv "$GEOM_CSV" || exit 1
     if [ "$MODE" = dry ]; then
