@@ -11,6 +11,8 @@ local_mode_solve/sfg_tuning_results/
 local_mode_solve/sfg_2799_results/
 local_mode_solve/sfg_airclad_results/
 
+local_mode_solve/slot_geometry_examples/
+
 # cluster run folders (chunked_sweep/supercloud/*.sh write to <repo>/outputs by default)
 chunked_sweep/results/
 outputs/
