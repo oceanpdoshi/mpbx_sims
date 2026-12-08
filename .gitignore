@@ -5,6 +5,7 @@
 local_mode_solve/dispersion_error_results/
 local_mode_solve/airclad_sim_results/
 local_mode_solve/undercut_sim_results/
+local_mode_solve/conformal_clad_sim_results/
 local_mode_solve/eta_calc_results/
 local_mode_solve/sfg_tuning_results/
 local_mode_solve/sfg_2799_results/
