@@ -17,23 +17,32 @@ check_env() {
 
 # check_geometry_csv CSV: read and check a geometry list exactly as the jobs will (run_geometry.py's
 # read_geometry_csv; no JAX, seconds) and print each geometry's rib type (regular / undercut /
-# conformal-clad), so a bad row (e.g. t_undercut > 0 with a cladding or a slab) stops the script
-# before anything is submitted.
+# conformal-clad, single ridge or slot pair), so a bad row (e.g. t_undercut > 0 with a cladding or a
+# slab, or an undercut slot pair whose ridges overlap) stops the script before anything is submitted.
+# The --dry-run of the submit scripts goes further: it builds every geometry and its chunk grids.
 check_geometry_csv() {
     HDF5_USE_FILE_LOCKING=FALSE PYTHONNOUSERSITE=1 "$PY" - "$REPO/chunked_sweep" "$1" <<'EOF'
 import sys
 sys.path.insert(0, sys.argv[1])
-from run_geometry import geometry_kind, read_geometry_csv
+from run_geometry import geometry_kind, kind_counts, read_geometry_csv
 rows = read_geometry_csv(sys.argv[2])
-kinds = [geometry_kind(r["geometry"]) for r in rows]
-n_uc = sum(k.startswith("undercut") for k in kinds)
-n_cc = sum(k.startswith("conformal") for k in kinds)
-print(f"geometries: {len(rows)} ({len(rows) - n_uc - n_cc} regular rib, {n_uc} undercut rib"
-      + (f", {n_cc} conformal-clad rib" if n_cc else "") + ")")
-for r, k in list(zip(rows, kinds))[:10]:
-    print(f"  {r['name']}: {k}")
+print(f"geometries: {kind_counts([r['geometry'] for r in rows])}")
+for r in rows[:10]:
+    print(f"  {r['name']}: {geometry_kind(r['geometry'])}")
 if len(rows) > 10:
     print(f"  ... and {len(rows) - 10} more")
+EOF
+}
+
+# t_gap_from_gap GAP REF W_TOP ETCH_DEPTH SIDEWALL_DEG -> prints a slot pair's center-to-center t_gap [µm]
+# for a gap measured as REF says (center | top | base: edge to edge between the ridge tops / bases);
+# a gap that is not a number >= 0 (> 0 center to center) stops the script (run_geometry.requested_t_gap)
+t_gap_from_gap() {
+    PYTHONNOUSERSITE=1 "$PY" - "$REPO/chunked_sweep" "$@" <<'EOF'
+import sys
+sys.path.insert(0, sys.argv[1])
+from run_geometry import requested_t_gap
+print(repr(requested_t_gap(*sys.argv[2:7])))
 EOF
 }
 

@@ -19,9 +19,9 @@ if "ipykernel" not in sys.modules and len(sys.argv) > 1:    # as a script: pytho
 geoms = rio.list_geometries(RUN)
 if geoms.empty:
     raise SystemExit(f"no geometry results (<name>/<name>_modes.h5) under {os.path.abspath(RUN)}: set RUN")
-print(geoms[[c for c in ("name", "t_ln", "etch_depth", "w_top", "sidewall_deg", "t_clad", "conformal_clad",
+print(geoms[[c for c in ("name", "t_ln", "etch_depth", "w_top", "t_gap", "sidewall_deg", "t_clad", "conformal_clad",
                           "t_undercut", "complete")
-             if c in geoms]].to_string())                    # t_undercut / conformal_clad: runs with such ribs only
+             if c in geoms]].to_string())                    # t_gap / t_undercut / conformal_clad: runs with such ribs only
 
 #%% One geometry: dispersion of the tracked modes
 G = geoms.iloc[0]["folder"]
@@ -64,11 +64,33 @@ else:
 allt = rio.load_all_tracks(RUN, targets=["TE00", "TM00"])
 lam0 = 1.55
 sel = allt[np.isclose(allt["lam"], allt["lam"].iloc[(allt["lam"] - lam0).abs().argmin()])]
+import run_geometry as RG  # noqa: E402  (JAX-free: ridge_base_width)
+
+
+def width_sweep_lines(d):
+    """[(label, rows)]: single ridges, then one line per slot gap that stays fixed across the width sweep,
+    the edge-to-edge gap at the ridge bases (make_geometries' SLOT_GAP_REF = "base") or the center-to-
+    center t_gap ("center"), whichever has fewer distinct values."""
+    if "t_gap" not in d:
+        return [("", d)]
+    slot = d["t_gap"] > 0
+    wb = np.array([RG.ridge_base_width(w, e, s) for w, e, s in zip(d["w_top"], d["etch_depth"], d["sidewall_deg"])])
+    base, center = np.round(d["t_gap"].to_numpy() - wb, 5), np.round(d["t_gap"].to_numpy(), 5)
+    use_base = len(set(base[slot])) <= len(set(center[slot]))
+    key = base if use_base else center
+    return [("one ridge", d[~slot])] + [(f"slot pair, {'gap at the bases' if use_base else 't_gap'} {1e3 * k:g} nm",
+                                         d[slot & (key == k)]) for k in sorted(set(key[slot]))]
+
+
 for t, d in sel.groupby("target"):
-    d = d.sort_values("w_top")
     plt.figure(figsize=(5, 3.5))
-    plt.plot(d["w_top"], d["ng"], "o-")
+    for lab, dg in width_sweep_lines(d):
+        if len(dg):
+            dg = dg.sort_values("w_top")
+            plt.plot(dg["w_top"], dg["ng"], "o-", label=lab or None)
     plt.xlabel("w_top [µm]")
     plt.ylabel(f"n_g of {t} at {lam0} µm")
+    if "t_gap" in d:
+        plt.legend(fontsize=8)
 
 plt.show()

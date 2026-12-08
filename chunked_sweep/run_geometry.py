@@ -7,6 +7,9 @@ one set of result files per geometry.
                                     an undercut rib (t_undercut > 0: SiO2 etched 1 µm below the LN)
     python run_geometry.py --out OUT --geom '{"t_ln": 0.6, "etch_depth": 0.4, "t_clad": 0.2, "conformal_clad": true}'
                                     a conformal SiO2 coat 0.2 µm thick on every LN face, air above
+    python run_geometry.py --out OUT --geom '{"etch_depth": 0.2, "w_top": 0.4, "sidewall_deg": 70, "t_clad": 0.4, "t_gap": 0.75}'
+                                    a slot pair: two such ridges 0.75 µm apart center to center (t_gap > 0;
+                                    combines with t_undercut / conformal_clad)
     python run_geometry.py --out OUT --geom-csv geometries.csv --row 3          one row (0-based)
     python run_geometry.py --out OUT --geom-csv geometries.csv --task 2 --n-tasks 10
                                     rows 2, 12, 22, ... (one task of a multi-geometry sweep)
@@ -83,6 +86,52 @@ UNDERCUT_KEY = "t_undercut"
 # structure, so it is planned as one (planar name). A plan's geometry holds the key only for a
 # conformal rib, so the other plans (and the runs they resume) are unchanged.
 CONFORMAL_KEY = "conformal_clad"
+# Optional geometry key / CSV column, the SLOT-PAIR toggle (tfln_rib.make_geometry): missing, empty, NaN
+# or 0 -> one ridge; > 0 -> two copies of the ridge t_gap apart CENTER TO CENTER [µm]
+# (RibGeometrySlot / RibGeometrySlotUndercut / RibGeometrySlotConformalClad, combined with the two
+# toggles above). The ridges may overlap, except in an undercut pair (t_gap > w_base, and t_undercut
+# at most (t_gap - w_base)/2 · tan(sidewall), where the groove between the pedestals closes). A plan's
+# geometry holds the key only for a pair, so the other plans (and the runs they resume) are unchanged.
+GAP_KEY = "t_gap"
+GAP_TOL = 1e-6           # µm; = tfln_rib._GAP_TOL (ridges closer than this count as touching)
+GAP_REFS = ("center", "top", "base")     # what a requested slot gap measures (t_gap_from_gap)
+SLOT_MIN_PX = 4          # the plan warns when a slot is narrower than this many pixels (dx) at its widest
+
+
+def ridge_base_width(w_top, etch_depth, sidewall_deg):
+    """Width of a ridge at its base [µm], as RibGeometry.w_base (without importing JAX)."""
+    if sidewall_deg >= 90:
+        return w_top
+    return w_top + 2.0 * etch_depth / math.tan(math.radians(sidewall_deg))
+
+
+def t_gap_from_gap(gap, ref, w_top, etch_depth, sidewall_deg):
+    """Center-to-center t_gap [µm] of a slot pair from the gap between its ridges as ``ref`` measures
+    it: 'center' (gap = t_gap), 'top' (edge to edge between the ridge tops: t_gap = w_top + gap) or
+    'base' (edge to edge between the ridge bases, at the slab / substrate: t_gap = w_base + gap)."""
+    if ref not in GAP_REFS:
+        raise SystemExit(f"slot gap reference {ref!r}: expected one of {GAP_REFS}")
+    if ref == "center":
+        return gap
+    return gap + (w_top if ref == "top" else ridge_base_width(w_top, etch_depth, sidewall_deg))
+
+
+def requested_t_gap(gap, ref, w_top, etch_depth, sidewall_deg):
+    """The t_gap [µm, rounded to 1 pm] of a slot pair the user asked for with gap ``gap`` measured as
+    ``ref`` says (make_geometries.py's SLOT_GAP, submit_single_geometry.sh's SLOT_GAP), refusing a gap
+    that is not a finite number >= 0 (> 0 center to center: 0 would be one ridge)."""
+    try:
+        gap = float(gap)
+    except (TypeError, ValueError):
+        raise SystemExit(f"slot gap {gap!r} is not a number (µm)") from None
+    if not (math.isfinite(gap) and gap >= 0) or (ref == "center" and gap == 0):
+        raise SystemExit(f"slot gap {gap:g} µm (measured {ref!r}) must be finite and >= 0, and > 0 center to center "
+                         "(a center-to-center gap of 0 is one ridge: no slot pair)")
+    t_gap = round(t_gap_from_gap(gap, ref, float(w_top), float(etch_depth), float(sidewall_deg)), 6)
+    if not t_gap > 0:
+        raise SystemExit(f"slot gap {gap:g} µm (measured {ref!r}) gives t_gap = {t_gap:g} µm center to center: "
+                         "no slot pair")
+    return t_gap
 
 
 def _conformal_requested(v):
@@ -126,17 +175,23 @@ def _fmt_nm(x):
 
 
 def geometry_name(g):
+    """Folder / file name of a plan geometry dict, e.g. tLN400_etch400_w1800_sw73_cladSiO2; an
+    undercut rib adds _undercut<nm>, a conformal coat _conformal, a slot pair _tgap<nm> after the
+    width (t_gap: center to center)."""
     clad = "SiO2" if math.isinf(g["t_clad"]) else ("air" if g["t_clad"] == 0 else f"{_fmt_nm(g['t_clad'])}nmSiO2")
     uc = g.get(UNDERCUT_KEY) or 0
+    gap = g.get(GAP_KEY) or 0
     return (f"tLN{_fmt_nm(g['t_ln'])}_etch{_fmt_nm(g['etch_depth'])}_w{_fmt_nm(g['w_top'])}"
-            f"_sw{g['sidewall_deg']:g}_clad{clad}" + (f"_undercut{_fmt_nm(uc)}" if uc else "")
+            + (f"_tgap{_fmt_nm(gap)}" if gap else "")
+            + f"_sw{g['sidewall_deg']:g}_clad{clad}" + (f"_undercut{_fmt_nm(uc)}" if uc else "")
             + ("_conformal" if g.get(CONFORMAL_KEY) else ""))
 
 
 def plan_geometry(params):
     """The geometry dict a plan stores (and result files compare against): GEOM_KEYS, plus
-    t_undercut only for an undercut rib and conformal_clad (True) only for a conformal rib with a
-    coat (``_has_conformal_shell``). ``params``: e.g. a geometry's ``as_dict()``."""
+    t_undercut only for an undercut rib, conformal_clad (True) only for a conformal rib with a
+    coat (``_has_conformal_shell``) and t_gap only for a slot pair. ``params``: e.g. a geometry's
+    ``as_dict()``."""
     g = {k: params[k] for k in GEOM_KEYS}
     if params.get(UNDERCUT_KEY):
         g[UNDERCUT_KEY] = params[UNDERCUT_KEY]
@@ -146,18 +201,39 @@ def plan_geometry(params):
                              "an undercut rib has no cladding")
         if _has_conformal_shell(g):
             g[CONFORMAL_KEY] = True
+    if params.get(GAP_KEY):
+        g[GAP_KEY] = params[GAP_KEY]
     return g
 
 
 def geometry_kind(g):
-    """'rib', 'undercut rib (...)' or 'conformal-clad rib (...)' for a plan geometry dict (log
-    lines, submit scripts)."""
+    """'rib', 'undercut rib (...)' or 'conformal-clad rib (...)' for a plan geometry dict, prefixed
+    by 'slot pair (...) of ' for a pair (log lines, submit scripts)."""
     uc = g.get(UNDERCUT_KEY) or 0
     if uc:
-        return f"undercut rib (SiO2 etched {uc:g} µm below the LN, no cladding)"
-    if g.get(CONFORMAL_KEY):
-        return f"conformal-clad rib (SiO2 {g['t_clad']:g} µm thick on every LN face, air above)"
-    return "rib"
+        kind = f"undercut rib (SiO2 etched {uc:g} µm below the LN, no cladding)"
+    elif g.get(CONFORMAL_KEY):
+        kind = f"conformal-clad rib (SiO2 {g['t_clad']:g} µm thick on every LN face, air above)"
+    else:
+        kind = "rib"
+    gap = g.get(GAP_KEY) or 0
+    if not gap:
+        return kind
+    wb = ridge_base_width(g["w_top"], g["etch_depth"], g["sidewall_deg"])
+    return (f"slot pair of {kind}: t_gap {gap:g} µm center to center = {1e3 * (gap - g['w_top']):.4g} nm "
+            f"between the ridge tops, {1e3 * (gap - wb):.4g} nm between their bases")
+
+
+def kind_counts(geoms):
+    """'N geometries (a regular rib, b undercut rib, c conformal-clad rib; d of them slot pairs)'
+    for a list of plan geometry dicts (submit scripts, make_geometries.py)."""
+    kinds = [geometry_kind(g) for g in geoms]
+    n_uc = sum("undercut rib" in k for k in kinds)
+    n_cc = sum("conformal-clad rib" in k for k in kinds)
+    n_sl = sum(k.startswith("slot pair") for k in kinds)
+    return (f"{len(geoms)} geometries ({len(geoms) - n_uc - n_cc} regular rib, {n_uc} undercut rib"
+            + (f", {n_cc} conformal-clad rib" if n_cc else "") + (f"; {n_sl} of them slot pairs" if n_sl else "")
+            + ")")
 
 
 def _undercut_row(g, uc_cell):
@@ -181,11 +257,41 @@ def _undercut_row(g, uc_cell):
     return None
 
 
+def _gap_row(g, gap_cell):
+    """Apply the optional t_gap cell of a CSV row to its geometry dict ``g`` (in place, after the
+    t_undercut cell), with the checks the slot classes make, without importing JAX. Returns an error
+    message or None."""
+    if gap_cell in (None, ""):
+        return None
+    try:
+        gap = float(gap_cell)
+    except ValueError:
+        return f"t_gap = {gap_cell!r} is not a number (µm, center to center; empty / 0 = one ridge)"
+    if gap != gap or gap == 0:                   # NaN / 0: one ridge
+        return None
+    if not (math.isfinite(gap) and gap > 0):
+        return f"t_gap must be >= 0 (0 = one ridge; > 0 = slot pair, center to center), got {gap_cell}"
+    uc = g.get(UNDERCUT_KEY) or 0
+    if uc:                                       # RibGeometrySlotUndercut: separate ridges, groove at most a V
+        wb = ridge_base_width(g["w_top"], g["etch_depth"], g["sidewall_deg"])
+        if not (gap > wb and gap > g["w_top"] + GAP_TOL):
+            return (f"an undercut slot pair needs separate ridges: t_gap = {gap:g} µm (center to center) must "
+                    f"exceed the ridge base width w_base = {wb:.6g} µm")
+        if g["sidewall_deg"] < 90:
+            lim = 0.5 * (gap - wb) * math.tan(math.radians(g["sidewall_deg"]))
+            if uc > lim + 1e-9 * max(1.0, lim):
+                return (f"t_undercut = {uc:g} µm would dig under the ridges of this slot pair: the oxide etch "
+                        f"between them closes into a V groove at (t_gap - w_base)/2 · tan(sidewall) = {lim:.6g} µm")
+    g[GAP_KEY] = gap
+    return None
+
+
 def read_geometry_csv(path):
     """Rows of a geometry list: columns t_ln, etch_depth, w_top, sidewall_deg, t_clad [µm, deg]
     (t_clad: inf = fully clad, 0 = air), optional 'name', optional 't_undercut' [µm] (empty or 0 =
     regular rib; > 0 = undercut rib, see UNDERCUT_KEY), optional 'conformal_clad' (empty / 0 /
-    false = planar cladding; 1 / true = conformal coat t_clad thick, see CONFORMAL_KEY). Blank
+    false = planar cladding; 1 / true = conformal coat t_clad thick, see CONFORMAL_KEY), optional
+    't_gap' [µm] (empty or 0 = one ridge; > 0 = slot pair, center to center, see GAP_KEY). Blank
     lines and lines starting with # are ignored."""
     try:
         with open(path, newline="", encoding="utf-8-sig") as f:          # utf-8-sig: also a BOM from Excel
@@ -213,6 +319,9 @@ def read_geometry_csv(path):
                                  "other (an undercut rib has no cladding)")
             if _has_conformal_shell(g):          # else the planar structure: planned (and named) as one
                 g[CONFORMAL_KEY] = True
+        err = _gap_row(g, r.get(GAP_KEY))
+        if err:
+            raise SystemExit(f"{path}, data row {i}: {err}")
         rows.append(dict(name=r.get("name") or geometry_name(g), geometry=g))
     names = [r["name"] for r in rows]
     dup = sorted({n for n in names if names.count(n) > 1})
@@ -271,7 +380,7 @@ def chunk_grid(chunk, geom):
     it); the window stays centered on the LN film.
     With FIT_DY_TO_FILM, dy is the chunk's dy adjusted to fit the film (``film_dy``)."""
     margin = C.MIN_MARGIN * chunk.lam_max
-    need_x = geom.w_base + 2 * margin
+    need_x = geom.w_base + getattr(geom, "t_gap", 0.0) + 2 * margin     # (a slot pair: both ridges)
     need_y = geom.t_ln + 2 * margin
     if geom.y_sub < geom.y0:                                  # undercut rib (RibGeometryUndercut)
         need_x = max(need_x, geom.w_footprint + 2 * C.MIN_UNDERCUT_MARGIN)
@@ -315,6 +424,15 @@ def layer_warnings(geom, grid):
         if geom.t_clad < t_px:
             w.append(f"conformal coat t_clad = {geom.t_clad:.6g} µm is thinner than a pixel along the sidewall "
                      f"normal (dx·sinθ + dy·cosθ = {1e3 * t_px:.3f} nm): not resolved on the sidewalls")
+    if getattr(geom, "is_slot", False):          # slot pair: is the slot itself resolved?
+        if geom.ridge_layout == "merged":
+            w.append(f"slot pair with overlapping ridge tops (t_gap = {geom.t_gap:g} µm <= w_top = {geom.w_top:g} µm): "
+                     "one merged ridge, no slot")
+        for what, width in (("the slot between the ridges", geom.slot_opening),
+                            ("the air left in the coated slot", getattr(geom, "slot_air_opening", 0.0))):
+            if 0 < width < SLOT_MIN_PX * grid["dx"] * (1 - 1e-9):
+                w.append(f"{what} is {1e3 * width:.4g} nm wide at its widest = {width / grid['dx']:.2g} pixels of "
+                         f"dx = {1e3 * grid['dx']:.3f} nm (< {SLOT_MIN_PX}): the slot mode is poorly resolved")
     return w
 
 
@@ -367,6 +485,7 @@ def geometry_plan(entry, chunks, step, fields, only=None):
             if g[f"enlarged_{ax}"]:
                 plan["warnings"].append(f"{c.name}: window enlarged in {ax} to {g[f'L{ax}']:.3f} µm "
                                         f"(MIN_MARGIN = {C.MIN_MARGIN} x λ_max of cladding around the guide"
+                                        + (" pair" if getattr(geom, "is_slot", False) else "")
                                         + (f"; undercut rib: pedestal + MIN_UNDERCUT_MARGIN = {C.MIN_UNDERCUT_MARGIN} µm"
                                            if geom.y_sub < geom.y0 else "")
                                         + (f"; conformal coat + MIN_COAT_MARGIN = {C.MIN_COAT_MARGIN} µm"
@@ -376,6 +495,35 @@ def geometry_plan(entry, chunks, step, fields, only=None):
     plan["warnings"] += [f"{'all chunks' if len(n) == len(chunks) else ', '.join(n)}: {msg}"
                          for msg, n in layer.items()]
     return plan
+
+
+def check_geometries(entries, chunks=None, step=None):
+    """Build every geometry of ``entries`` (read_geometry_csv rows) as the jobs will, short of the
+    smoothing and the solve: its tfln_rib class (with the class's own parameter checks), its mpbx
+    shapes, and in every chunk its window and grid (``geometry_plan``), the geometry aligned to that
+    grid and its shapes there. Imports JAX; ~10-50 ms per geometry after the import.
+    Returns (errors, warnings): errors = [(name, message)], warnings = {plan warning: [names]}."""
+    from utils.setup_jax import setup_jax
+    setup_jax("cpu", verbose=False)
+    from mpbjax import grid_2d
+    from geometry_gen.tfln_rib import align_to_grid, make_geometry
+    chunks, step = chunks or C.CHUNKS, step or C.STEP
+    errors, warns = [], {}
+    for e in entries:
+        try:
+            geom = make_geometry(**e["geometry"])
+            geom.shapes()
+            geom.describe()
+            plan = geometry_plan(e, chunks, step, "none")
+            for c in plan["chunks"]:
+                g = c["grid"]
+                grid = grid_2d(g["Lx"], g["Ly"], g["Nx"], g["Ny"])
+                align_to_grid(geom, grid, frac=C.ALIGN_FRAC, warn=False).shapes()
+            for w in plan["warnings"]:
+                warns.setdefault(w, []).append(e["name"])
+        except (Exception, SystemExit) as ex:                # noqa: BLE001  report them all, not the first
+            errors.append((e["name"], f"{type(ex).__name__}: {ex}"))
+    return errors, warns
 
 
 def plan_estimates(plan):
@@ -706,7 +854,8 @@ def main():
     ap.add_argument("--out", required=True, help="output folder (one sub-folder per geometry)")
     ap.add_argument("--geom", default="{}", help="JSON dict of RibGeometry parameters (default geometry otherwise); "
                     "t_undercut > 0 makes it an undercut rib (RibGeometryUndercut), conformal_clad true a "
-                    "conformal SiO2 coat t_clad thick (RibGeometryConformalClad)")
+                    "conformal SiO2 coat t_clad thick (RibGeometryConformalClad), t_gap > 0 a slot pair of "
+                    "such ridges t_gap apart center to center (RibGeometrySlot*)")
     ap.add_argument("--name", default=None, help="name of the --geom geometry (default: built from its parameters)")
     ap.add_argument("--geom-csv", default=None, help="CSV geometry list (see geometries_example.csv)")
     ap.add_argument("--row", type=int, default=None, help="0-based row of --geom-csv")

@@ -578,6 +578,9 @@ def list_geometries(run_dir):
     if "conformal_clad" in df:                 # a run with conformal coats: False = planar t_clad, after t_clad
         cc = df.pop("conformal_clad").fillna(False).astype(bool)
         df.insert(list(df.columns).index("t_clad") + 1, "conformal_clad", cc)
+    if "t_gap" in df:                          # a run with slot pairs: 0 = one ridge, column after w_top
+        gap = df.pop("t_gap").fillna(0.0)
+        df.insert(list(df.columns).index("w_top") + 1, "t_gap", gap)
     return df
 
 
@@ -587,9 +590,9 @@ def load_all_tracks(run_dir, targets=None):
     parts = []
     for _, g in list_geometries(run_dir).iterrows():
         t = load_tracks(g["folder"], targets=targets)
-        for k in ("name", "t_ln", "etch_depth", "w_top", "sidewall_deg", "t_clad", "conformal_clad", "t_undercut",
-                  "complete"):
-            if k in g:                         # t_undercut / conformal_clad: only in runs with such ribs
+        for k in ("name", "t_ln", "etch_depth", "w_top", "t_gap", "sidewall_deg", "t_clad", "conformal_clad",
+                  "t_undercut", "complete"):
+            if k in g:                         # t_gap / t_undercut / conformal_clad: only in runs with such ribs
                 t[k] = g[k]
         parts.append(t)
     return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()

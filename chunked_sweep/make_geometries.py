@@ -1,6 +1,6 @@
 """Write a geometry list (CSV) for a multi-geometry sweep: every combination of the lists below.
 
-    python make_geometries.py geometries.csv
+    .venv/bin/python chunked_sweep/make_geometries.py geometries.csv    (the venv: CHECK_GEOMS needs JAX)
 
 Edit the lists, run, then submit with supercloud/submit_geometry_sweep.sh geometries.csv.
 Units: µm and degrees. t_clad: inf = SiO2 everywhere above the film, 0 = air,
@@ -13,14 +13,25 @@ thick on every LN face (top, sidewalls, slab), air above (tfln_rib.RibGeometryCo
 conformal coat is not combined with an undercut (skipped, with a count printed); with t_clad 0 or
 inf, or on an unetched film, it is the planar structure, so that row is written as planar (and
 dropped if the planar row is already in the list).
+SLOT picks single ridges and / or SLOT PAIRS: two copies of the ridge side by side (any rib type and
+cladding above; tfln_rib.RibGeometrySlot / RibGeometrySlotUndercut / RibGeometrySlotConformalClad),
+SLOT_GAP apart as SLOT_GAP_REF measures it. The CSV gets their center-to-center distance as a t_gap
+column (the jobs' toggle: empty / 0 = one ridge). An undercut pair needs separate ridges and an
+undercut no deeper than where the groove between its pedestals closes; other combinations are
+skipped, with a count printed.
+CHECK_GEOMS builds every geometry the way the jobs will (no solve) before the CSV is written, so a
+geometry that cannot be built stops here instead of in a cluster job.
 """
 import csv
 import itertools
 import math
+import os
+import re
 import numpy as np
 import sys
 
 import sweep_config as C
+import run_geometry as RG               # (no JAX at import; check_geometries imports it)
 
 T_LN = [0.400]                          # LN film thickness
 ETCH_FRACTION = [1.0]                   # etch depth / t_ln (1.0 = fully etched, no slab)
@@ -33,6 +44,18 @@ T_UNDERCUT = [0]                        # RIB TYPE: 0 = regular rib; > 0 = under
                                         # e.g. undercut sweep: T_CLAD = [0.0]; T_UNDERCUT = [0.5, 1.0]
 CONFORMAL = [True]                              # False = planar (SiO2 top t_clad above the ridge top)
 T_CLAD = np.arange(0.05, 0.35+0.05/2.0, 0.05)   # conformal: coat thickness on every LN face
+SLOT = [False]                          # RIDGE COUNT: False = one ridge; True = a SLOT PAIR (two copies of the
+                                        # ridge side by side); [False, True] = both (a bare True / False works
+                                        # too). e.g. slot sweep: SLOT = [True]; SLOT_GAP = [0.1, 0.15, 0.2]
+SLOT_GAP = [0.200]                      # slot pairs only: the gap between the two ridges [µm], measured as
+SLOT_GAP_REF = "base"                   # "base" = edge to edge between the ridge BASES (at the slab / substrate,
+                                        # the narrowest point for separate ridges); "top" = edge to edge between
+                                        # the ridge tops; "center" = center to center (= the CSV's t_gap)
+
+CHECK_GEOMS = True                      # before writing the CSV, build every geometry as the jobs will: its
+                                        # tfln_rib class (with all of its parameter checks), its mpbx shapes,
+                                        # and every chunk's window and grid (sweep_config.CHUNKS). Imports JAX
+                                        # (~10 s), solves nothing. Nothing is written if a geometry fails.
 
 
 # The film interfaces sit at the same sub-pixel position in every chunk only if every film / slab
@@ -42,11 +65,69 @@ T_CLAD = np.arange(0.05, 0.35+0.05/2.0, 0.05)   # conformal: coat thickness on e
 DY = 0.0125
 
 
+def _as_list(v):
+    """A sweep setting as a list: SLOT = True is read as [True], SLOT_GAP = 0.2 as [0.2]."""
+    return list(v) if isinstance(v, (list, tuple, np.ndarray)) else [v]
+
+
+def slot_choices():
+    """[(slot?, gap as SLOT_GAP_REF measures it, or None)]: one ridge, and / or one pair per SLOT_GAP."""
+    if SLOT_GAP_REF not in RG.GAP_REFS:
+        raise SystemExit(f"SLOT_GAP_REF = {SLOT_GAP_REF!r}: expected one of {RG.GAP_REFS}")
+    slots = [bool(s) for s in _as_list(SLOT)]
+    if not slots:
+        raise SystemExit("SLOT is empty: [False] = single ridges, [True] = slot pairs, [False, True] = both")
+    out = [(False, None)] if False in slots else []
+    if True in slots:
+        gaps = _as_list(SLOT_GAP)
+        if not gaps:
+            raise SystemExit("SLOT_GAP is empty: slot pairs (True in SLOT) need at least one gap")
+        for gap in gaps:
+            RG.requested_t_gap(gap, SLOT_GAP_REF, 1.0, 0.0, 90.0)     # the gap's own checks (>= 0, ...)
+            out.append((True, round(float(gap), 6)))
+    return out
+
+
+def _template(msg):
+    """A warning with its numbers blanked, to count how many geometries share it."""
+    return re.sub(r"[-+]?\d+(?:\.\d+)?(?:e[-+]?\d+)?", "#", msg)
+
+
+def check(entries):
+    """CHECK_GEOMS: build every geometry (run_geometry.check_geometries) and report. Returns the
+    number of geometries that fail."""
+    import time
+    t0 = time.perf_counter()
+    print(f"CHECK_GEOMS: building {len(entries)} geometries as the jobs will (classes, shapes, "
+          f"{len(C.CHUNKS)} chunk grids each) ...", flush=True)
+    try:
+        errors, warns = RG.check_geometries(entries)
+    except ImportError as ex:
+        raise SystemExit(f"CHECK_GEOMS needs the project venv (JAX + mpbx): {ex}. Run this with .venv/bin/python "
+                         "(chunked_sweep/supercloud/setup_env.sh makes it), or set CHECK_GEOMS = False; "
+                         "nothing was written.") from None
+    print(f"CHECK_GEOMS: {len(entries) - len(errors)}/{len(entries)} geometries OK "
+          f"({time.perf_counter() - t0:.1f} s)")
+    groups = {}
+    for msg, names in warns.items():
+        groups.setdefault(_template(msg), []).append((msg, names))
+    for tmpl, items in sorted(groups.items(), key=lambda kv: -sum(len(n) for _, n in kv[1])):
+        n = len({nm for _, names in items for nm in names})
+        msg, names = items[0]
+        print(f"  warning in {n} geometr{'y' if n == 1 else 'ies'}, e.g. {names[0]}: {msg}")
+    for name, err in errors[:20]:
+        print(f"  FAILED {name}: {err}")
+    if len(errors) > 20:
+        print(f"  ... and {len(errors) - 20} more failures")
+    sys.stdout.flush()                            # (before a SystemExit message on stderr)
+    return len(errors)
+
+
 def main():
     out = sys.argv[1] if len(sys.argv) > 1 else "geometries.csv"
-    rows, skipped, skipped_cc, demoted = [], 0, 0, 0
-    for t, ef, w, sw, tc, uc, cf in itertools.product(T_LN, ETCH_FRACTION, W_TOP, SIDEWALL_DEG, T_CLAD, T_UNDERCUT,
-                                                       CONFORMAL):
+    rows, skipped, skipped_cc, demoted, skipped_slot, film_pairs = [], 0, 0, 0, {}, 0
+    for t, ef, w, sw, tc, uc, cf, (slot, gap) in itertools.product(T_LN, ETCH_FRACTION, W_TOP, SIDEWALL_DEG, T_CLAD,
+                                                                    T_UNDERCUT, CONFORMAL, slot_choices()):
         # round to 1 pm / 1e-6 deg: lists built by repeated addition carry float noise
         # (0.40800000000000003), and an unrounded t_ln next to a rounded etch leaves a
         # ~1e-17 µm "slab" that the geometry treats as a real layer
@@ -63,6 +144,16 @@ def main():
             continue
         if cf and not (etch > 0 and 0 < tc < math.inf):    # a coat of 0 / inf, or on a flat film: planar
             cf, demoted = False, demoted + 1
+        if slot and etch == 0:                    # an unetched film has no ridges to pair: the film row
+            slot, film_pairs = False, film_pairs + 1
+        t_gap = RG.requested_t_gap(gap, SLOT_GAP_REF, w, etch, sw) if slot else 0.0
+        if slot:                                  # the pair rules the jobs check (RG._gap_row)
+            err = RG._gap_row(dict(t_ln=t, etch_depth=etch, w_top=w, sidewall_deg=sw, t_clad=tc, t_undercut=uc),
+                              t_gap)
+            if err:
+                key = _template(err.split(":")[0]).replace("#", "x")
+                skipped_slot.setdefault(key, []).append(f"w_top={w}, gap={gap}, t_undercut={uc}: {err}")
+                continue
         dy = t / max(1, round(t / DY)) if C.FIT_DY_TO_FILM else DY     # = run_geometry.film_dy
         # a conformal coat's surfaces (above the ridge, beside it) are horizontal layers at the guide
         for name, th in (("t_ln", t), ("slab", t - etch), ("t_undercut", uc), ("t_clad (conformal)", tc if cf else 0)):
@@ -70,7 +161,7 @@ def main():
                 print(f"note: {name} = {th:.4f} µm is not a multiple of dy = {1e3 * dy:.3f} nm "
                       f"(t_ln={t}, etch fraction={ef})")
         row = dict(name="", t_ln=t, etch_depth=etch, w_top=w, sidewall_deg=sw, t_clad=tc, t_undercut=uc,
-                   conformal_clad=int(cf))
+                   conformal_clad=int(cf), t_gap=t_gap)
         if row not in rows:                       # (a demoted conformal row can repeat a planar one)
             rows.append(row)
     if skipped:
@@ -78,26 +169,43 @@ def main():
               f"(an undercut rib has no cladding and no slab)")
     if skipped_cc:
         print(f"skipped {skipped_cc} conformal combination(s) with t_undercut > 0 (an undercut rib has no cladding)")
+    for why, combos in skipped_slot.items():
+        print(f"skipped {len(combos)} slot-pair combination(s): {why} (e.g. {combos[0]})")
     if demoted:
         print(f"note: {demoted} conformal combination(s) with t_clad 0 / inf or etch fraction 0 are the planar "
               "structure: written as planar rows (duplicates dropped)")
+    if film_pairs:
+        print(f"note: {film_pairs} slot-pair combination(s) with etch fraction 0 are an unetched film (no ridges to "
+              "pair): written as single-ridge rows (duplicates dropped)")
     if not rows:
-        raise SystemExit("no geometries (check T_UNDERCUT / CONFORMAL against T_CLAD / ETCH_FRACTION)")
+        raise SystemExit("no geometries (check T_UNDERCUT / CONFORMAL / SLOT against T_CLAD / ETCH_FRACTION / SLOT_GAP)")
     n_cc = sum(r["conformal_clad"] for r in rows)
-    if not n_cc:                                  # no conformal row: the CSV format of before
-        for r in rows:
-            del r["conformal_clad"]
-    with open(out, "w", newline="", encoding="utf-8") as f:
-        f.write("# made by make_geometries.py; one row per geometry (µm, degrees); t_clad inf = fully clad, 0 = air;"
-                " t_undercut 0 = regular rib, > 0 = undercut rib"
-                + ("; conformal_clad 1 = SiO2 coat t_clad thick on every LN face (air above), 0 = planar t_clad"
-                   if n_cc else "") + "\n")
-        w = csv.DictWriter(f, fieldnames=list(rows[0]))
-        w.writeheader()
-        w.writerows(rows)
-    n_uc = sum(r["t_undercut"] > 0 for r in rows)
-    print(f"{len(rows)} geometries ({len(rows) - n_uc - n_cc} regular rib, {n_uc} undercut rib"
-          + (f", {n_cc} conformal-clad rib" if n_cc else "") + f") -> {out}")
+    n_sl = sum(r["t_gap"] > 0 for r in rows)
+    for key, n in (("conformal_clad", n_cc), ("t_gap", n_sl)):
+        if not n:                                 # no such row: the CSV format of before
+            for r in rows:
+                del r[key]
+    tmp = f"{out}.part"                           # parsed (and checked) before it becomes `out`
+    try:
+        with open(tmp, "w", newline="", encoding="utf-8") as f:
+            f.write("# made by make_geometries.py; one row per geometry (µm, degrees); t_clad inf = fully clad, 0 = air;"
+                    " t_undercut 0 = regular rib, > 0 = undercut rib"
+                    + ("; conformal_clad 1 = SiO2 coat t_clad thick on every LN face (air above), 0 = planar t_clad"
+                       if n_cc else "")
+                    + (f"; t_gap 0 = one ridge, > 0 = slot pair this far apart center to center (made from "
+                       f"SLOT_GAP {SLOT_GAP_REF} gaps)" if n_sl else "") + "\n")
+            w = csv.DictWriter(f, fieldnames=list(rows[0]))
+            w.writeheader()
+            w.writerows(rows)
+        entries = RG.read_geometry_csv(tmp)       # exactly what the submit scripts and the jobs read
+        if CHECK_GEOMS and check(entries):
+            raise SystemExit(f"CHECK_GEOMS: geometries above fail to build; {out} was NOT written. "
+                             "Fix the lists (or set CHECK_GEOMS = False to write it anyway).")
+        os.replace(tmp, out)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    print(f"{RG.kind_counts([e['geometry'] for e in entries])} -> {out}")
 
 
 if __name__ == "__main__":

@@ -16,7 +16,7 @@ sys.path.insert(0, HERE)
 os.environ.setdefault("HDF5_USE_FILE_LOCKING", "FALSE")
 
 import results_io as rio  # noqa: E402
-from run_geometry import CONFORMAL_KEY, GEOM_KEYS, UNDERCUT_KEY, read_geometry_csv  # noqa: E402
+from run_geometry import CONFORMAL_KEY, GAP_KEY, GEOM_KEYS, UNDERCUT_KEY, read_geometry_csv  # noqa: E402
 
 
 def main():
@@ -30,8 +30,10 @@ def main():
     rows, parts = [], []
     entries = read_geometry_csv(os.path.join(run, "geometries.csv"))
     # geometry columns: t_undercut only in runs with undercut ribs (then 0 = a regular rib), conformal_clad
-    # only in runs with conformal-clad ribs (1 = conformal coat t_clad thick, 0 = planar t_clad)
-    gkeys = list(GEOM_KEYS) + [k for k in (UNDERCUT_KEY, CONFORMAL_KEY) if any(k in e["geometry"] for e in entries)]
+    # only in runs with conformal-clad ribs (1 = conformal coat t_clad thick, 0 = planar t_clad), t_gap only
+    # in runs with slot pairs (center-to-center distance of the two ridges; 0 = one ridge)
+    gkeys = list(GEOM_KEYS) + [k for k in (UNDERCUT_KEY, CONFORMAL_KEY, GAP_KEY)
+                               if any(k in e["geometry"] for e in entries)]
     for e in entries:
         gdir = os.path.join(run, e["name"])
         mpath = os.path.join(gdir, f"{e['name']}_modes.h5")

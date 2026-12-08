@@ -32,7 +32,7 @@ bash chunked_sweep/supercloud/submit_geometry_sweep.sh my_geoms.csv   # many geo
 | `results_io.py` | writes the per-geometry result files and **reads them** (`load_modes`, `load_tracks`, `load_field`, `list_geometries`, `load_all_tracks`) |
 | `collect_run.py` | run-level tables over all geometries of a run (`run_summary.csv`, `all_tracks.csv`) |
 | `make_geometries.py` | writes a geometry list (CSV) from lists of widths, thicknesses, ... |
-| `geometries_example.csv` | the CSV format (incl. the optional `t_undercut` column: the rib type; a `conformal_clad` column is also optional, §4.4) |
+| `geometries_example.csv` | the CSV format (incl. the optional `t_undercut` column: the rib type; `conformal_clad` and `t_gap`, slot pairs, are also optional, §4.4) |
 | `analyze_results.py` | notebook-style (#%%) plotting examples |
 | `supercloud/setup_env.sh` | one-time environment setup on a login node |
 | `supercloud/submit_single_geometry.sh` | submit one geometry (also `--test`, `--dry-run`, `--resume`) |
@@ -336,6 +336,15 @@ SiO2 top above the ridge top); `1` = a **conformal coat** (`tfln_rib.RibGeometry
 A coat of `T_CLAD` 0 or inf, or one on an unetched film, is the planar structure and is run (and
 named) as one. Otherwise the geometry name ends in `_conformal`.
 
+The ridge count is the `SLOT` setting: `0` = one ridge; `1` = a **slot pair**, two copies of the
+ridge side by side (`tfln_rib.RibGeometrySlot`, `...SlotUndercut`, `...SlotConformalClad`, combined
+with `T_UNDERCUT` / `CONFORMAL_CLAD`). `SLOT_GAP` is the gap between the two ridges, measured as
+`SLOT_GAP_REF` says: `base` = edge to edge between the ridge bases, `top` = between the ridge tops,
+`center` = center to center. The script converts it to the center-to-center `t_gap` the run stores
+and names it by (`..._w400_tgap745.59_sw70_...`). An undercut pair needs separate ridges and an
+undercut no deeper than where the groove between its pedestals closes, `(t_gap - w_base)/2 ·
+tan(SIDEWALL_DEG)`; the check stops the script before a run folder is made otherwise.
+
 It creates `outputs/<RUN_NAME>_<date-time>/` with `geometries.csv` (one row), `run_info.txt` (git
 commits, settings, job id), `logs/`, a **copy of this repo's code** in `code/` (so editing
 `sweep_config.py` or pulling while the job waits in the queue cannot change the run; a resume uses the
@@ -347,7 +356,7 @@ version is stored with every geometry, and a resume after an mpbx update prints 
 ### 4.4 Many geometries
 
 ```bash
-python chunked_sweep/make_geometries.py my_geoms.csv     # edit its lists first (or write the CSV by hand)
+.venv/bin/python chunked_sweep/make_geometries.py my_geoms.csv   # edit its lists first (or write the CSV by hand)
 bash chunked_sweep/supercloud/submit_geometry_sweep.sh my_geoms.csv --dry-run
 bash chunked_sweep/supercloud/submit_geometry_sweep.sh my_geoms.csv
 ```
@@ -368,6 +377,26 @@ coat `MIN_COAT_MARGIN` (0.25 µm) inside, with air above and beside it. Otherwis
 touch the periodic image of the substrate. The plan also warns when a coat is thinner than a pixel
 along the sidewall normal. `run_summary.csv` gets a `conformal_clad` column. In
 `analyze_sims_common.build_geometry_table`, index a coat sweep by `("t_LN_nm", "W_wg_nm", "t_clad_nm")`.
+
+Slot pairs are the CSV's optional `t_gap` column (empty / 0 = one ridge; > 0 = two copies of the
+ridge this far apart **center to center**, any rib type and cladding). In `make_geometries.py`:
+`SLOT = [False]` (single ridges), `[True]` (pairs) or `[False, True]` (both), with the gaps in
+`SLOT_GAP` measured as `SLOT_GAP_REF` says (`"base"`: edge to edge between the ridge bases, the
+default; `"top"`; `"center"`). A base or top gap keeps the slot the same width across a `W_TOP`
+sweep, where a fixed center-to-center distance would make the wider pairs overlap. Undercut pairs
+that would intersect, or whose undercut would dig under the ridges, are skipped with a count printed.
+A pair's window leaves `MIN_MARGIN` · λ_max beside both ridges, and the plan warns when the slot is
+narrower than 4 pixels (`dx`) at its widest, or when the ridge tops overlap (no slot). Run tables get a
+`t_gap` column; index a slot sweep by `t_gap` too (`analyze_sims_common.build_geometry_table` does not
+read it yet).
+
+`make_geometries.py`'s `CHECK_GEOMS = True` (the default) builds every geometry of the list before
+writing the CSV, the way the jobs will short of the smoothing and the solve: its `tfln_rib` class with
+all of its parameter checks, its mpbx shapes, and its window and grid in every chunk. It takes ~10 s
+for the JAX import plus a few ms per geometry, groups the plan warnings, and writes nothing if a
+geometry fails. It needs the project venv (JAX + mpbx), hence `.venv/bin/python` above; with
+`CHECK_GEOMS = False` any Python with numpy will do. The submit scripts' own check is faster but
+JAX-free (the CSV rules only); their `--dry-run` builds the geometries too.
 
 * **Job array** (`submit_geometry_sweep.sh`): one array task per geometry (up to `MAX_TASKS`; beyond
   that a task solves rows k, k + N, ...), `CPUS = 24` cores each by default (two geometries per

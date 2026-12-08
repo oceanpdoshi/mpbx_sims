@@ -75,18 +75,30 @@ def build_geometry_table(sweep_dirs, index=("t_LN_nm", "W_wg_nm")):
     Geometries of one or more sweeps (a folder or a list of folders), indexed by `index`, from each sweep's
     run_summary.csv (lengths in um there).
 
-    Columns: t_LN_nm, W_wg_nm, etch_depth_nm, sidewall_deg (from horizontal), t_clad_nm (0 = air),
+    Columns: t_LN_nm, W_wg_nm, etch_depth_nm, sidewall_deg (from horizontal),
+             t_clad_nm (0 = air, inf = fully clad: SiO2 to the top of the window; with any inf the column is float,
+             e.g. 1350.0, instead of int),
              t_undercut_nm (only for sweeps with undercut ribs: depth of the SiO2 etch below the LN, 0 = regular rib),
              conformal_clad (only for sweeps with conformal coats: True = SiO2 t_clad thick on every LN face, air
              above; False = planar t_clad). A sweep over coat thicknesses needs t_clad_nm in `index`, e.g.
              index=("t_LN_nm", "W_wg_nm", "t_clad_nm"),
+             t_gap_nm, gap_base_nm, gap_top_nm (only for sweeps with slot pairs: two ridges t_gap_nm apart center to
+             center, 0 = one ridge; gap_base_nm / gap_top_nm = the edge-to-edge gap between the ridge bases / tops,
+             t_gap minus the base / top width, negative where the bases overlap, <NA> for one ridge). Index a slot
+             sweep by the gap it held fixed (make_geometries.py's SLOT_GAP_REF): e.g.
+             index=("t_LN_nm", "W_wg_nm", "gap_base_nm") for "base" (the default), "gap_top_nm" for "top",
+             "t_gap_nm" for "center", or "t_gap_nm" when the sweep mixes single ridges and pairs,
              fpath_tracks (<name>_tracks.csv: tracked TE00 ... TM30 branches vs. lambda),
              fpath_modes  (<name>_modes.csv: every solved mode vs. lambda),
-    minus the ones moved into the index.
+    minus the ones moved into the index. All lengths are rounded to 1 nm (the CSVs give um).
+    A fully clad sweep can be indexed by t_clad_nm as any other: GEOMS.loc[(400, 1000, np.inf)].
     """
     if isinstance(sweep_dirs, (str, os.PathLike)):
         sweep_dirs = [sweep_dirs]
-    um_to_nm = lambda s: np.rint(1000 * s).astype(int)
+    def um_to_nm(s):  # whole nm (int); a column with inf (t_clad of a fully clad rib) stays float, inf kept
+        nm = np.rint(1000 * s)
+        return nm if np.isinf(nm).any() else nm.astype(int)
+
     parts = []
     for sweep_dir in sweep_dirs:
         summary = pd.read_csv(os.path.join(sweep_dir, "run_summary.csv"))
@@ -104,6 +116,14 @@ def build_geometry_table(sweep_dirs, index=("t_LN_nm", "W_wg_nm")):
             cols["t_undercut_nm"] = um_to_nm(summary["t_undercut"].fillna(0))
         if "conformal_clad" in summary:  # empty / 0 = planar cladding
             cols["conformal_clad"] = summary["conformal_clad"].fillna(0).astype(bool)
+        if "t_gap" in summary:  # empty / 0 = one ridge
+            t_gap = summary["t_gap"].fillna(0)
+            sw = summary["sidewall_deg"]  # ridge base width as RibGeometry.w_base (vertical walls: w_base = w_top)
+            w_base = summary["w_top"] + np.where(sw >= 90, 0.0, 2 * summary["etch_depth"] / np.tan(np.radians(sw)))
+            cols["t_gap_nm"] = um_to_nm(t_gap)
+            for col, w in (("gap_base_nm", w_base), ("gap_top_nm", summary["w_top"])):
+                cols[col] = pd.array(um_to_nm(t_gap - w), dtype="Int64")
+                cols[col][(t_gap <= 0).to_numpy()] = pd.NA
         cols["fpath_tracks"] = [os.path.join(sweep_dir, n, f"{n}_tracks.csv") for n in summary["name"]]
         cols["fpath_modes"] = [os.path.join(sweep_dir, n, f"{n}_modes.csv") for n in summary["name"]]
         parts.append(pd.DataFrame(cols))
@@ -114,7 +134,12 @@ def build_geometry_table(sweep_dirs, index=("t_LN_nm", "W_wg_nm")):
         raise KeyError(f"Index columns {missing_cols} are not in the sweeps' run_summary.csv")
     geoms = geoms.set_index(list(index)).sort_index()
     if not geoms.index.is_unique:
-        raise ValueError(f"More than one geometry with the same {tuple(index)}")
+        dup = geoms[geoms.index.duplicated(keep=False)]
+        differ = [c for c in dup.columns if not c.startswith("fpath_")
+                  and (dup.groupby(level=list(range(len(index))), dropna=False)[c].nunique(dropna=False) > 1).any()]
+        key = dup.index[0] if isinstance(dup.index[0], tuple) else (dup.index[0],)
+        raise ValueError(f"More than one geometry with the same {tuple(index)}, e.g. {tuple(getattr(v, 'item', lambda: v)() for v in key)}"
+                         + (f"; they differ in {', '.join(differ)}: add one of these to `index`" if differ else ""))
     missing = [f for f in pd.concat([geoms["fpath_tracks"], geoms["fpath_modes"]]) if not os.path.isfile(f)]
     if missing:
         raise FileNotFoundError(f"{len(missing)} result files missing, e.g. {missing[0]}")
