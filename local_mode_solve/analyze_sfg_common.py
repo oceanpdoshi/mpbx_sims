@@ -1,9 +1,10 @@
 """
-Shared sum-frequency-generation (SFG) helpers of the MPBX sweep analysis scripts (analyze_airclad_sims.py, SFG_2799.py,
-SFG_airclad.py): the TE00(lambda_1) + TE00(lambda_2) -> TE00(lambda_3) phase mismatch for a fixed lambda_2 or over a 2D
-(lambda_1, lambda_2) grid, the 2D flat points of that map, first-order QPM transfer functions at them or for a given
-poling period (one device with both lasers tuned), the poling period that phase-matches the widest lambda_3 range
-inside the lasers' tuning ranges, and the SFG plots.
+Shared sum-frequency-generation (SFG) helpers of the MPBX sweep analysis scripts (analyze_airclad_sims.py,
+analyze_undercut_sims.py, analyze_conformal_clad.py, SFG_2799.py, SFG_airclad.py): the TE00(lambda_1) + TE00(lambda_2) -> TE00(lambda_3) phase
+mismatch for a fixed lambda_2 or over a 2D (lambda_1, lambda_2) grid, the 2D flat points of that map, first-order QPM
+transfer functions at them or for a given poling period (one device with both lasers tuned), the poling period that
+phase-matches the widest lambda_3 range inside the lasers' tuning ranges, the SFG plots, and the per-geometry /
+per-device 2D-SFG jobs that run_jobs (analyze_sims_common.py) runs in parallel worker processes.
 
 Process: omega_3 = omega_1 + omega_2, i.e. 1/lambda_3 = 1/lambda_1 + 1/lambda_2 (vacuum wavelengths), with
     Delta_k = k_3 - k_2 - k_1 = 2 pi (n_3 / lambda_3 - n_2 / lambda_2 - n_1 / lambda_1)   [rad/um]
@@ -635,14 +636,15 @@ def overlay_tuning_ranges(ax, maps, lam1_range_nm, lam2_range_nm, period_um=None
     ax.legend(handles=handles, loc="lower left", fontsize=asc.LEGEND_FS, framealpha=0.9)
 
 
-def plot_sfg2d_transfer(dev, curve, geom_label, L_pol_mm, colors):
+def plot_sfg2d_transfer(dev, curve, geom_label, L_pol_mm, colors, curve_col="W_wg_nm", legend_title=r"$W_{wg}$ (nm)"):
     """
-    One 2D-SFG device (a one-row device table with W_wg_nm, x_point ('black' / 'red': solid / dashed line) and the
+    One 2D-SFG device (a one-row device table with curve_col, x_point ('black' / 'red': solid / dashed line) and the
     sfg2d_transfer info; curve: its sfg2d_transfer curve): transfer function vs. the tuned wavelength (the longer one at the flat point; the zoom can extend below the
     fixed one), zoomed to its peak, with lambda_3 on top. If the main lobe runs past the end of the tunable range, the
     zoom uses its known half and the title gives a lower bound for the FWHM. Grey bands: tuned wavelengths where one of
     the three waves is on a TE/TM anticrossing (curve reliable False), where the curve is not trustworthy.
-    geom_label: the geometry part of the title; L_pol_mm: poled length (title); colors: {W_wg_nm: color}.
+    geom_label: the geometry part of the title; L_pol_mm: poled length (title); colors: {curve_col value: color};
+    legend_title: the legend's title (the legend entry is the device's curve_col value and poling period).
     """
     d = dev.iloc[0]
     bounds = (d["tuning_lo_nm"], d["tuning_hi_nm"])
@@ -661,7 +663,7 @@ def plot_sfg2d_transfer(dev, curve, geom_label, L_pol_mm, colors):
              + "\n" + fwhm)
     fig, ax = asc.plot_transfer_curves(dev, [curve], "lam_long_nm", setup, bounds,
                                        r"SFG transfer function $\mathrm{sinc}^2(\Delta k_{QPM} L_{pol}/2)$", title,
-                                       "W_wg_nm", colors, r"$W_{wg}$ (nm)", xlim=xlim)
+                                       curve_col, colors, legend_title, xlim=xlim)
     # Grey bands over the unreliable stretches of the tuned wavelength that are in view (title note only if any)
     lo, hi = ax.get_xlim()
     lam, bad = curve["lam_long_nm"].to_numpy(), ~curve["reliable"].to_numpy() & np.isfinite(curve["transfer"].to_numpy())
@@ -673,3 +675,60 @@ def plot_sfg2d_transfer(dev, curve, geom_label, L_pol_mm, colors):
         ax.set_title(title + "; grey: TE/TM anticrossing (unreliable)", fontsize=asc.TITLE_FS, pad=12)
         ax.set_xlim(lo, hi)
     return fig, ax
+
+
+# ============================================================================ #
+# 2D-SFG jobs for run_jobs (analyze_sims_common.py): run one per geometry / device, in parallel worker processes
+# ============================================================================ #
+def sfg2d_geometry_job(geom, lam_grid_nm, stitch, edge_margin_nm, te_frac_min, ng_gap_max, merge_nm, grad_tol,
+                       label_step_um=None, fine_step_um=None, dpi=None, keep_fig=False):
+    """
+    The 2D SFG of one geometry, as one job. geom = (fpath_tracks, geom_label, save_path): its TE00 track is read from
+    fpath_tracks (read_tracks; stitch: make it continuous across the chunk seams), its Delta_k(lambda_1, lambda_2) map
+    computed on lam_grid_nm (sfg2d_maps) and its 2D flat points found (sfg2d_flat_points with edge_margin_nm,
+    te_frac_min, ng_gap_max, merge_nm, grad_tol). If save_path (an .svg path, or None) or keep_fig: the map figure
+    (plot_sfg2d_map with geom_label, label_step_um, fine_step_um), saved to save_path (dpi, default DPI; transparent).
+    Returns (flat, dropped, fig): dropped = the candidates sfg2d_flat_points dropped (its attrs['dropped']); fig = the
+    open figure if keep_fig (of use only when run in this process), else None.
+    """
+    fpath_tracks, geom_label, save_path = geom
+    te00 = asc.read_tracks(fpath_tracks, "TE00", stitch)
+    maps = sfg2d_maps(te00, lam_grid_nm)
+    flat = sfg2d_flat_points(te00, maps, edge_margin_nm, te_frac_min, ng_gap_max, merge_nm, grad_tol)
+    fig = None
+    if save_path is not None or keep_fig:
+        fig, _ = plot_sfg2d_map(maps, flat, geom_label, label_step_um=label_step_um, fine_step_um=fine_step_um)
+        if save_path is not None:
+            fig.savefig(save_path, dpi=asc.DPI if dpi is None else dpi, transparent=True)
+        if not keep_fig:
+            plt.close(fig)
+            fig = None
+    return flat, flat.attrs.get("dropped", []), fig
+
+
+def sfg2d_device_job(dev, L_um, lam_tf_nm, stitch, te_frac_min, ng_gap_max, L_pol_mm, curve_col, legend_title,
+                     dpi=None, keep_fig=False):
+    """
+    The SFG transfer function of one device poled at a 2D flat point, as one job. dev = (fpath_tracks, flat_pt, keys,
+    geom_label, color, save_path): flat_pt is a sfg2d_flat_points row of the geometry whose TE00 track is in
+    fpath_tracks (read_tracks with stitch); its transfer function is sfg2d_transfer with L_um, lam_tf_nm, te_frac_min,
+    ng_gap_max. keys: the device-table columns to put first (the geometry, x_point 'black' / 'red'; with curve_col).
+    If save_path or keep_fig: its figure (plot_sfg2d_transfer with geom_label, L_pol_mm, the color of its curve_col
+    value, legend_title), saved to save_path (dpi, default DPI; transparent).
+    Returns (row, curve, fig): row = keys + the sfg2d_transfer info (one device-table row); curve = its transfer
+    function; fig = the open figure if keep_fig, else None.
+    """
+    fpath_tracks, flat_pt, keys, geom_label, color, save_path = dev
+    curve, info = sfg2d_transfer(asc.read_tracks(fpath_tracks, "TE00", stitch), flat_pt, L_um, lam_tf_nm, te_frac_min,
+                                 ng_gap_max)
+    row = {**keys, **info}
+    fig = None
+    if save_path is not None or keep_fig:
+        fig, _ = plot_sfg2d_transfer(pd.DataFrame([row]), curve, geom_label, L_pol_mm, {row[curve_col]: color},
+                                     curve_col, legend_title)
+        if save_path is not None:
+            fig.savefig(save_path, dpi=asc.DPI if dpi is None else dpi, transparent=True)
+        if not keep_fig:
+            plt.close(fig)
+            fig = None
+    return row, curve, fig

@@ -1,7 +1,8 @@
 """
 TE00 -> TE00 SHG phase mismatch Delta_k(lambda) of the air-clad TFLN ridge sweep (MPBX), its flat points, and the SH
 transfer functions sinc^2(Delta_k_QPM L_pol / 2) of devices poled at those flat points (sections 1-6; section 3b: the
-SHG group-velocity mismatch 1/v_g,SH - 1/v_g,FH at one FH wavelength vs. W_wg); then the same
+SHG group-velocity mismatch 1/v_g,SH - 1/v_g,FH at one FH wavelength vs. W_wg; section 6b: the SH transfer function of
+every width poled for one SH wavelength, SH_TRANSFER_FUNC_SEL_WAV); then the same
 for sum-frequency generation with a fixed lambda_2 and a design lambda_1 (sections 7-10); then SFG with lambda_1 and
 lambda_2 both free: Delta_k(lambda_1, lambda_2) maps, their 2D flat points, and transfer functions there (sections 11-12).
 
@@ -40,7 +41,7 @@ importlib.reload(analyze_sfg_common)   # (after analyze_sims_common, which it im
 from analyze_sims_common import (C_UM_PER_FS, DPI, FIGSIZE, LABEL_FS, LAM_FH_NM, LEGEND_FS, MPBX_SIMS_DIR, TICK_FS,
                                  TITLE_FS, build_geometry_table, delta_k_TE00, flat_points, gvm_shg, plot_delta_k_curves,
                                  plot_transfer_curves, qpm_transfer, read_modes, read_seams, read_tracks,
-                                 setup_wavelength_axes, sh_transfer, sweep_colors, zoom_window)
+                                 setup_wavelength_axes, sh_transfer, sweep_colors, te_frac_nodes_min, zoom_window)
 from analyze_sfg_common import (FLAT2D_COLUMNS, delta_k_SFG, lam3_sfg, plot_sfg2d_map, plot_sfg2d_transfer,
                                 setup_sfg_axes, sfg2d_flat_points, sfg2d_maps, sfg2d_transfer)
 
@@ -68,7 +69,10 @@ TF_WIDTHS = {
     600: {"widths": range(300, 1100 + 1, 100), "red_x": True},
     700: {"widths": range(300, 800 + 1, 100), "red_x": True},
 }
-SHOW_INDIVIDUAL_FIGS = False  # sections 6, 10-12: also display the per-geometry figures (else only saved, with SAVE_FIGS)
+SHOW_INDIVIDUAL_FIGS = False  # sections 6, 6b, 10-12: also display the per-geometry figures (else only saved, with SAVE_FIGS)
+# Section 6b: every width poled for this SH wavelength (Delta_k_QPM = 0 at lambda_SH = SH_TRANSFER_FUNC_SEL_WAV, i.e. at
+# lambda_FH = 2 x it), one SH transfer-function figure per width in sh_transfer_per_width_SH-<rounded>nm_Lpol<L>mm/
+SH_TRANSFER_FUNC_SEL_WAV = 577  # (nm)
 
 # SHG group-velocity mismatch vs. W_wg (section 3b): TE00 fundamental (FH) at this wavelength, TE00 second harmonic (SH)
 # at half of it; GVM = 1/v_g2 - 1/v_g1 = (n_g,SH - n_g,FH) / c (2: SH, 1: FH)
@@ -105,7 +109,9 @@ if not LAMBDA_1_SFG[0] <= LAMBDA_1_QPM_SFG <= LAMBDA_1_SFG[1]:
     raise ValueError(f"LAMBDA_1_QPM_SFG = {LAMBDA_1_QPM_SFG} nm is outside LAMBDA_1_SFG = {LAMBDA_1_SFG} nm")
 for _name, _lam in (("LAMBDA_2_SFG", LAMBDA_2_SFG), ("LAMBDA_1_QPM_SFG", LAMBDA_1_QPM_SFG),
                     ("lambda_3 at LAMBDA_1_QPM_SFG", 1 / (1 / LAMBDA_1_QPM_SFG + 1 / LAMBDA_2_SFG)),
-                    ("GVM_MISMATCH_WAV", GVM_MISMATCH_WAV), ("its SH wavelength GVM_MISMATCH_WAV / 2", GVM_MISMATCH_WAV / 2)):
+                    ("GVM_MISMATCH_WAV", GVM_MISMATCH_WAV), ("its SH wavelength GVM_MISMATCH_WAV / 2", GVM_MISMATCH_WAV / 2),
+                    ("SH_TRANSFER_FUNC_SEL_WAV", SH_TRANSFER_FUNC_SEL_WAV),
+                    ("its FH wavelength 2 x SH_TRANSFER_FUNC_SEL_WAV", 2 * SH_TRANSFER_FUNC_SEL_WAV)):
     if not LAM_SOLVED_NM[0] <= _lam <= LAM_SOLVED_NM[1]:
         raise ValueError(f"{_name} = {_lam:.1f} nm is outside the solved {LAM_SOLVED_NM[0]}-{LAM_SOLVED_NM[1]} nm range")
 _n_steps = (LAM_SOLVED_NM[1] - LAM_SOLVED_NM[0]) / SFG2D_STEP_NM if SFG2D_STEP_NM > 0 else np.nan
@@ -360,18 +366,20 @@ def plot_transfer(dev_t, curves_t, x_col, setup_axes, bounds, ylabel, title, fwh
                                 r"$W_{wg}$ (nm)", fwhm_col=fwhm_col, fwhm_label=fwhm_label, xlim=xlim)
 
 
-def plot_sh_transfer(dev_t, curves_t, t_LN_nm, W_wg_nm=None, xlim=None):
+def plot_sh_transfer(dev_t, curves_t, t_LN_nm, W_wg_nm=None, xlim=None, qpm_sh_nm=None):
     """
     SH transfer functions of the devices of one t_LN (dev_t: DEVICES rows; curves_t: their TF_CURVES), with the SH
     wavelength twin axis. Solid: poled for the black X; dashed: poled for a red X. Legend: width and poling period.
-    W_wg_nm: put the width in the title, plus a line with the FWHM(s) (one-width figures). xlim: zoom to this FH range
-    [nm], widened to round FH ticks (the SH ticks are half of them, so both axes stay aligned). Default: 800-2000 nm.
+    W_wg_nm: put the width in the title, plus a line with the FWHM(s) in SH wavelength (one-width figures). xlim: zoom
+    to this FH range [nm], widened to round FH ticks (the SH ticks are half of them, so both axes stay aligned).
+    Default: 800-2000 nm. qpm_sh_nm: the SH wavelength the devices are poled for, added to the title (section 6b).
     """
     width = "" if W_wg_nm is None else rf"$W_{{wg}}$ = {W_wg_nm} nm, "
+    qpm = "" if qpm_sh_nm is None else rf", QPM at $\lambda_{{SH}}$ = {qpm_sh_nm:g} nm"
     return plot_transfer(dev_t, curves_t, "lam_FH_nm", setup_wavelength_axes, (LAM_FH_NM[0], LAM_FH_NM[-1]),
                          r"SH transfer function $\mathrm{sinc}^2(\Delta k_{QPM} L_{pol}/2)$",
-                         rf"$t_{{LN}}$ = {t_LN_nm} nm, {width}airclad, $L_{{pol}}$ = {L_POL_MM:g} mm",
-                         fwhm_col=None if W_wg_nm is None else "fwhm_FH_nm", fwhm_label="FH", xlim=xlim)
+                         rf"$t_{{LN}}$ = {t_LN_nm} nm, {width}airclad, $L_{{pol}}$ = {L_POL_MM:g} mm{qpm}",
+                         fwhm_col=None if W_wg_nm is None else "fwhm_SH_nm", fwhm_label="SH", xlim=xlim)
 
 
 for _fig in globals().get("TF_FIGS", {}).values():  # re-running this cell: close the previous run's figures
@@ -409,7 +417,7 @@ if DEV_SETTINGS != (L_POL_MM, STITCH_SEAMS):
 for _fig in globals().get("IND_FIGS", {}).values():  # re-running this cell: close the previous run's figures
     plt.close(_fig)
 IND_FIGS = {}
-IND_DIR = os.path.join(OUT_DIR, f"sh_transfer_per_width_Lpol{L_POL_MM:g}mm")  # one tLN<t>nm subfolder per t_LN
+IND_DIR = os.path.join(OUT_DIR, f"sh_transfer_per_width_flattestDeltaKpts_Lpol{L_POL_MM:g}mm")  # a tLN<t>nm subfolder per t_LN
 if not (SAVE_FIGS or SHOW_INDIVIDUAL_FIGS):
     print("section 6: SAVE_FIGS and SHOW_INDIVIDUAL_FIGS are both False, so no per-width figures were made")
 else:
@@ -429,6 +437,76 @@ else:
     if SAVE_FIGS:
         n_w = DEVICES.groupby(["t_LN_nm", "W_wg_nm"]).ngroups
         print(f"saved {n_w} per-width SH transfer-function figures to {IND_DIR}{os.sep}tLN<t_LN>nm")
+
+
+#%% 6b. Every width poled for lambda_SH = SH_TRANSFER_FUNC_SEL_WAV: SH transfer function zoomed to its peak, per t_LN
+# The poling period Lambda = 2 pi / Delta_k(lambda_FH = 2 x SH_TRANSFER_FUNC_SEL_WAV) zeroes Delta_k_QPM there, and
+# T = sinc^2(Delta_k_QPM L_pol / 2) (sh_transfer, as in section 4, with that point in place of a flat point).
+# Every simulated width, except where TE00 is cut off at the FH or SH. Same figures as section 6.
+SEL_FH_NM = 2 * SH_TRANSFER_FUNC_SEL_WAV
+SEL_TAG = f"SH-{int(np.floor(SH_TRANSFER_FUNC_SEL_WAV + 0.5))}nm"  # SH wavelength rounded to the nearest nm
+sel_rows, SEL_CURVES, sel_skipped = [], [], []  # SEL_CURVES[i]: the transfer function of SEL_DEVICES row i
+for t_LN, W in GEOMS.index:
+    te00 = load_tracks(t_LN, W, "TE00")
+    design = delta_k_TE00(te00, [SEL_FH_NM]).iloc[0]  # lam_FH_nm, delta_k_rad_per_um, period_um at the design point
+    if not np.isfinite(design["delta_k_rad_per_um"]):
+        sel_skipped.append((t_LN, W))
+        continue
+    curve, info = sh_transfer(te00, DK[(DK["t_LN_nm"] == t_LN) & (DK["W_wg_nm"] == W)], design, L_POL_UM)
+    te_min = min(te_frac_nodes_min(te00, SEL_FH_NM), te_frac_nodes_min(te00, SEL_FH_NM / 2))
+    sel_rows.append({"t_LN_nm": t_LN, "W_wg_nm": W, "x_point": "black", **info, "te_frac_min_nodes": float(te_min)})
+    SEL_CURVES.append(curve)
+if not sel_rows:
+    raise ValueError(f"TE00 is cut off at lambda_FH = {SEL_FH_NM:g} nm in every geometry: nothing for section 6b")
+SEL_DEVICES = pd.DataFrame(sel_rows)
+
+print(f"poled for lambda_SH = {SH_TRANSFER_FUNC_SEL_WAV:g} nm (lambda_FH = {SEL_FH_NM:g} nm), L_pol = {L_POL_MM:g} mm: "
+      f"{len(SEL_DEVICES)} devices" + (f"; skipped (TE00 cut off): {sel_skipped}" if sel_skipped else ""))
+print("\npoling period [um]:")
+print(SEL_DEVICES.pivot(index="t_LN_nm", columns="W_wg_nm", values="period_um").round(3).to_string())
+print("\nFWHM in SH wavelength [nm] (NaN: the main lobe runs off the 400-1000 nm SH range or into the TE00 cutoff):")
+print(SEL_DEVICES.pivot(index="t_LN_nm", columns="W_wg_nm", values="fwhm_SH_nm").round(3).to_string())
+if (SEL_DEVICES["samples_per_fwhm"] < 20).any():
+    print("WARNING: some peaks have < 20 samples across their FWHM: lower TF_PHASE_STEP (analyze_sims_common.py)")
+_multi = SEL_DEVICES[SEL_DEVICES["n_lobes_above_half"] > 1]
+if len(_multi):
+    print(f"NOTE: {len(_multi)} devices also phase-match other wavelengths (n_lobes_above_half > 1; the zoomed figures show "
+          f"only the main lobe): {list(_multi[['t_LN_nm', 'W_wg_nm']].itertuples(index=False, name=None))}")
+_hybrid = SEL_DEVICES[SEL_DEVICES["te_frac_min_nodes"] < GVM_TE_FRAC_MIN]
+if len(_hybrid):
+    print(f"NOTE: TE00 is on a TE/TM anticrossing at the FH or SH (te_frac < {GVM_TE_FRAC_MIN:g}) for these devices, so "
+          f"their transfer function is uncertain: {list(_hybrid[['t_LN_nm', 'W_wg_nm']].itertuples(index=False, name=None))}")
+
+for _fig in globals().get("SEL_FIGS", {}).values():  # re-running this cell: close the previous run's figures
+    plt.close(_fig)
+SEL_FIGS = {}
+SEL_DIR = os.path.join(OUT_DIR, f"sh_transfer_per_width_{SEL_TAG}_Lpol{L_POL_MM:g}mm")  # a tLN<t>nm subfolder per t_LN
+if not (SAVE_FIGS or SHOW_INDIVIDUAL_FIGS):
+    print("section 6b: SAVE_FIGS and SHOW_INDIVIDUAL_FIGS are both False, so no per-width figures were made")
+else:
+    for i, dev in SEL_DEVICES.iterrows():
+        t_LN, W = dev["t_LN_nm"], dev["W_wg_nm"]
+        dev_w = SEL_DEVICES.loc[[i]]
+        fig, ax = plot_sh_transfer(dev_w, [SEL_CURVES[i]], t_LN, W_wg_nm=W, xlim=zoom_window(dev_w),
+                                   qpm_sh_nm=SH_TRANSFER_FUNC_SEL_WAV)
+        if SAVE_FIGS:
+            sub_dir = os.path.join(SEL_DIR, f"tLN{t_LN}nm")
+            os.makedirs(sub_dir, exist_ok=True)
+            fig.savefig(os.path.join(sub_dir, f"sh_transfer_TE00_SHG_tLN{t_LN}nm_W{W}nm_{SEL_TAG}_Lpol{L_POL_MM:g}mm_"
+                                              "airclad.svg"), dpi=DPI, transparent=True)
+        if SHOW_INDIVIDUAL_FIGS:
+            SEL_FIGS[(t_LN, W)] = fig
+        else:
+            plt.close(fig)
+    if SHOW_INDIVIDUAL_FIGS:
+        plt.show()
+    if SAVE_FIGS:
+        print(f"saved {len(SEL_DEVICES)} per-width SH transfer-function figures to {SEL_DIR}{os.sep}tLN<t_LN>nm")
+if SAVE_TABLES:
+    os.makedirs(OUT_DIR, exist_ok=True)
+    _name = f"sh_transfer_devices_{SEL_TAG}_Lpol{L_POL_MM:g}mm_airclad.csv"
+    SEL_DEVICES.to_csv(os.path.join(OUT_DIR, _name), index=False, float_format="%.8g")
+    print(f"saved {_name} ({len(SEL_DEVICES)} rows) to {OUT_DIR}")
 
 
 #%% 7. SFG: Delta_k(lambda_1) = k_3 - k_2 - k_1 (TE00 + TE00 -> TE00) for every geometry, lambda_2 fixed

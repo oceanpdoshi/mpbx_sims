@@ -1,8 +1,10 @@
 """
-Shared helpers of the MPBX sweep analysis scripts (analyze_airclad_sims.py, analyze_undercut_sims.py, SFG_2799.py):
+Shared helpers of the MPBX sweep analysis scripts (analyze_airclad_sims.py, analyze_undercut_sims.py,
+analyze_conformal_clad.py, SFG_2799.py):
 reading a sweep's tracked modes and plotting their dispersion, the TE00 -> TE00 SHG phase mismatch Delta_k(lambda),
 its flat points and group-velocity mismatch, first-order QPM transfer functions sinc^2(Delta_k_QPM L / 2), and the plot
-formatting the scripts share. The SFG counterparts (Delta_k = k_3 - k_2 - k_1, 2D maps, their flat points and
+formatting the scripts share, and run_jobs (independent jobs, e.g. one per geometry, in parallel worker processes).
+The SFG counterparts (Delta_k = k_3 - k_2 - k_1, 2D maps, their flat points and
 transfer functions) are in analyze_sfg_common.py.
 
 Units: lengths in nm unless a name says _um; wavenumbers and Delta_k in rad/um; poling period in um.
@@ -15,11 +17,15 @@ then the cells that use it.
 for itself, e.g. `import analyze_sims_common as asc; asc.TF_PHASE_STEP = 0.02`. The others are also copied into the
 scripts by their `from analyze_sims_common import ...`, so overriding them that way would reach only some figures.)
 """
+import contextlib
 import getpass
+import multiprocessing
 import os
 import platform
 import re
+import sys
 
+import matplotlib as mpl
 import matplotlib.patheffects as patheffects
 import matplotlib.pyplot as plt
 import matplotlib.ticker as mticker
@@ -650,3 +656,61 @@ def zoom_window(dev_w, suffix="FH", bounds=None):
     lo = (lo_e.fillna(lam0 - fwhm / 2) - ZOOM_MARGIN_FWHM * fwhm).min()
     hi = (hi_e.fillna(lam0 + fwhm / 2) + ZOOM_MARGIN_FWHM * fwhm).max()
     return max(lo, bounds[0]), min(hi, bounds[1])
+
+
+# ============================================================================ #
+# Running independent jobs (e.g. one per geometry) in parallel worker processes
+# ============================================================================ #
+_TF_SETTINGS = ("TF_X_MAX", "TF_PHASE_STEP", "ZOOM_MARGIN_FWHM")  # read only by the functions here: copied to workers
+
+
+def _changed_rcparams():
+    """This process's matplotlib rcParams that differ from matplotlib's defaults (backend settings excluded)."""
+    skip = {"backend", "backend_fallback", "interactive"}
+    return {k: v for k, v in mpl.rcParams.items() if k not in skip and v != mpl.rcParamsDefault[k]}
+
+
+def _worker_init(rc, tf_settings):
+    """Start of a worker process: draw with Agg (a worker displays nothing), with the parent's rcParams and settings."""
+    mpl.use("Agg")
+    mpl.rcParams.update(rc)
+    globals().update(tf_settings)
+
+
+@contextlib.contextmanager
+def _main_script_hidden():
+    """
+    While worker processes start: hide the calling script from them. With the spawn start method (Windows, macOS),
+    each new process first re-runs the main script (sys.modules['__main__'].__file__, or its module name under
+    python -m), unless the script's code is guarded by `if __name__ == '__main__'`, which the #%% cell scripts are not:
+    every worker would re-run the whole analysis. The workers only need the shared modules, which they import.
+    """
+    main = sys.modules["__main__"]
+    saved = {k: main.__dict__[k] for k in ("__file__", "__spec__") if k in main.__dict__}
+    main.__dict__.pop("__file__", None)
+    main.__spec__ = None
+    try:
+        yield
+    finally:
+        main.__dict__.pop("__spec__", None)
+        main.__dict__.update(saved)
+
+
+def run_jobs(func, jobs, n_workers):
+    """
+    [func(job) for job in jobs], in order. n_workers > 1: in a pool of that many worker processes (at most one per
+    job and one per CPU), started with the spawn start method on every platform; else in this process.
+    func must be importable by the workers, i.e. defined at the top level of a module (analyze_*_common.py, not a
+    script), and the jobs and results must be picklable. The workers draw with Agg, using this process's changed
+    rcParams and its TF_X_MAX, TF_PHASE_STEP and ZOOM_MARGIN_FWHM; any other change made here at run time (e.g. to a
+    module constant) does not reach them: they import the modules afresh from disk.
+    """
+    jobs = list(jobs)
+    n = min(n_workers, len(jobs), os.cpu_count() or 1)
+    if n <= 1:
+        return [func(job) for job in jobs]
+    ctx = multiprocessing.get_context("spawn")
+    with _main_script_hidden():  # the whole pool's lifetime, so a worker restarted mid-run is covered too
+        with ctx.Pool(n, initializer=_worker_init,
+                      initargs=(_changed_rcparams(), {k: globals()[k] for k in _TF_SETTINGS})) as pool:
+            return pool.map(func, jobs, chunksize=1)

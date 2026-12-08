@@ -16,18 +16,27 @@ Figures (OUT_DIR = local_mode_solve/undercut_sim_results/), one subfolder tLN<t>
     sh_transfer_TE00_SHG_tLN<t>nm_W<W>nm_Lpol<L>mm_airclad_undercut_zoom.svg  the same, zoomed to the peaks
 and, once per t_LN (section 3b):
     gvm_TE00_SHG_FH<lambda>nm_tLN<t>nm_airclad_undercut.svg    SHG group-velocity mismatch map, W_wg x t_undercut
+2D SFG (sections 7-8), in OUT_DIR/sfg_2d/, one subfolder tLN<t>nm per t_LN, and in it for each (W_wg, t_undercut):
+    sfg2d_delta_k_TE00_tLN<t>nm_W<W>nm_undercut<U>nm_airclad.svg     SFG Delta_k(lambda_1, lambda_2) map, 2D flat points
+    sfg2d_transfer_TE00_tLN<t>nm_W<W>nm_undercut<U>nm_fixed-<lam>nm_Lpol<L>mm_airclad.svg
+        SFG transfer function of the device poled at each reliable 2D flat point (shorter wavelength fixed at <lam> nm,
+        the longer one tuned)
 
 Run it cell by cell (#%%) in VS Code / Spyder, or top to bottom: `python analyze_undercut_sims.py`.
 
 Units: lengths in nm unless a name says _um; wavenumbers and Delta_k in rad/um; poling period in um.
 Convention (same as qpm_tools.py): Delta_k = k_SH - 2 k_FH, first-order QPM poling period Lambda = 2 pi / Delta_k.
+SFG (sections 7-8): 1/lambda_3 = 1/lambda_1 + 1/lambda_2, Delta_k = k_3 - k_2 - k_1, all three waves TE00.
 Helpers shared with analyze_airclad_sims.py (sweep loading, Delta_k, flat points, QPM transfer functions, plot
-formatting) live in analyze_sims_common.py.
+formatting) live in analyze_sims_common.py, and the SFG ones in analyze_sfg_common.py.
 """
 #%% Imports and constants
+import glob
 import importlib
 import os
 import sys
+import time
+from functools import partial
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -41,17 +50,20 @@ if os.path.basename(HERE) != "local_mode_solve" and os.path.isdir(os.path.join(H
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import analyze_sims_common
-importlib.reload(analyze_sims_common)  # re-running this cell picks up edits to the shared module
+import analyze_sfg_common
+importlib.reload(analyze_sims_common)  # re-running this cell picks up edits to the shared modules
+importlib.reload(analyze_sfg_common)   # (after analyze_sims_common, which it imports)
 from matplotlib.patches import Rectangle
 from analyze_sims_common import (DPI, FIGSIZE, LABEL_FS, LAM_FH_NM, MPBX_SIMS_DIR, TICK_FS, TITLE_FS,
                                  build_geometry_table, delta_k_TE00, flat_points, fmt_3sig, gvm_shg, plot_delta_k_curves,
-                                 plot_transfer_curves, read_modes, read_seams, read_tracks, setup_wavelength_axes,
-                                 sh_transfer, sweep_colors, te_frac_nodes_min, zoom_window)
+                                 plot_transfer_curves, read_modes, read_seams, read_tracks, run_jobs,
+                                 setup_wavelength_axes, sh_transfer, sweep_colors, te_frac_nodes_min, zoom_window)
+from analyze_sfg_common import FLAT2D_COLUMNS, sfg2d_device_job, sfg2d_geometry_job
 
-SAVE_FIGS = True    # True: write each figure as .svg into OUT_DIR/tLN<t>nm/
-SAVE_TABLES = False  # True: write the geometry, Delta_k, flat-point, GVM and SH-transfer device tables as .csv into OUT_DIR
+SAVE_FIGS = True    # True: write each figure as .svg into OUT_DIR/tLN<t>nm/ (2D SFG: OUT_DIR/sfg_2d/tLN<t>nm/)
+SAVE_TABLES = False  # True: write the geometry, Delta_k, flat-point, GVM, SH-transfer and 2D-SFG tables as .csv into OUT_DIR
 SHOW_FIGS = False   # True: also display every per-(t_LN, W_wg) figure (3 per (t_LN, W_wg), 162 in all); False: only save
-                    # them (the 3 GVM maps of section 3b are always displayed)
+                    # them (the 3 GVM maps of section 3b are always displayed; the 2D-SFG figures: SHOW_SFG2D_FIGS)
 
 # Plot formatting (LABEL_FS, TITLE_FS, LEGEND_FS, TICK_FS, FIGSIZE, DPI), the FH reference lines (FH_REF_LINES_NM) and
 # the SHG FH grid (LAM_FH_NM) are shared with analyze_airclad_sims.py: set them in analyze_sims_common.py
@@ -92,6 +104,31 @@ GVM_MISMATCH_WAV = 577*2.0  # FH wavelength [nm]
 if not LAM_FH_NM[0] <= GVM_MISMATCH_WAV <= LAM_FH_NM[-1]:
     raise ValueError(f"GVM_MISMATCH_WAV = {GVM_MISMATCH_WAV} nm: the FH and its SH must be solved, so it must lie in "
                      f"{LAM_FH_NM[0]:g}-{LAM_FH_NM[-1]:g} nm")
+
+# 2D SFG (sections 7-8): TE00(lambda_1) + TE00(lambda_2) -> TE00(lambda_3), omega_3 = omega_1 + omega_2, both input
+# wavelengths free over the solved 400-2000 nm. Per geometry: the Delta_k(lambda_1, lambda_2) map, its 2D flat points
+# (grad Delta_k = 0: all three waves group-velocity matched), and at each reliable flat point the SFG transfer function
+# of a device poled there (L_POL_MM), the shorter wavelength fixed and the longer one tuned. As analyze_airclad_sims.py
+# sections 11-12; flat points failing any of the three checks below get no transfer function
+SFG2D_STEP_NM = 2            # grid step of the Delta_k(lambda_1, lambda_2) maps [nm]
+SFG2D_EDGE_MARGIN_NM = 10    # 2D flat points must be this far from every edge (400 / 2000 nm, lambda_3 = 400 nm, cutoff)
+SFG2D_TE_FRAC_MIN = 0.9      # ... and not on a TE/TM anticrossing: te_frac >= this at all three waves
+SFG2D_NG_GAP_MAX = 0.02      # ... and no under-resolved feature: |chord n_g - solver n_g| <= this in each wave's interval
+# Poling-period contours of the maps: labelled at the colorbar's round periods (None, as analyze_airclad_sims.py) or at
+# the multiples of this period [um]; plus thinner unlabelled ones at the multiples of SFG2D_PERIOD_FINE_STEP_UM [um]
+# (None: none). E.g. 0.5 and 0.1, as in SFG_2799.py
+SFG2D_PERIOD_LABEL_STEP_UM = None
+SFG2D_PERIOD_FINE_STEP_UM = None
+SHOW_SFG2D_FIGS = False     # True: also display every 2D-SFG map and transfer function (one map per geometry, 540 in
+                             # all, plus one transfer function per flat point); False: only save them
+# Sections 7-8 compute and save the geometries (and then the devices) in this many worker processes in parallel (at most
+# one per CPU; each needs ~0.3 GB). 1: one after another in this process, as is done with SHOW_SFG2D_FIGS = True.
+SFG2D_N_WORKERS = 10
+LAM_SOLVED_NM = (400, 2000)  # every geometry of these sweeps was solved at 400-2000 nm
+_n_steps = (LAM_SOLVED_NM[1] - LAM_SOLVED_NM[0]) / SFG2D_STEP_NM if SFG2D_STEP_NM > 0 else np.nan
+if not (np.isfinite(_n_steps) and abs(_n_steps - round(_n_steps)) < 1e-9):
+    raise ValueError(f"SFG2D_STEP_NM = {SFG2D_STEP_NM} nm must be positive and divide the solved "
+                     f"{LAM_SOLVED_NM[1] - LAM_SOLVED_NM[0]} nm range (e.g. 1, 2, 4, 5)")
 
 #%% Paths (MPBX_SIMS_DIR, in analyze_sims_common.py, depends on the platform)
 SWEEP_DIRS = [os.path.join(MPBX_SIMS_DIR, d) for d in (
@@ -469,7 +506,7 @@ else:
               f"to {OUT_DIR}{os.sep}tLN<t_LN>nm")
 
 
-#%% 6. Save the tables
+#%% 6. Save the SHG tables
 if SAVE_TABLES:
     os.makedirs(OUT_DIR, exist_ok=True)
     GEOMS.to_csv(os.path.join(OUT_DIR, "geometries.csv"))
@@ -481,3 +518,178 @@ if SAVE_TABLES:
     print(f"saved geometries.csv, delta_k_TE00_SHG_airclad_undercut.csv ({len(table)} rows), "
           f"flat_points_TE00_SHG_airclad_undercut.csv ({len(FLAT)} rows) and {dev_name} ({len(DEVICES)} rows) "
           f"to {OUT_DIR}")
+
+
+#%% 7. 2D SFG: Delta_k(lambda_1, lambda_2) with both wavelengths free (400-2000 nm): one map per geometry, 2D flat points
+LAM2D_NM = np.arange(LAM_SOLVED_NM[0], LAM_SOLVED_NM[1] + SFG2D_STEP_NM / 2, SFG2D_STEP_NM)  # both map axes [nm]
+SFG2D_DIR = os.path.join(OUT_DIR, "sfg_2d")  # one tLN<t>nm subfolder per t_LN; W_wg and t_undercut in the file names
+FLAT2D_MERGE_NM = 20  # flat cells closer than this belong to one flat region (broad valleys come out fragmented)
+FLAT2D_GRAD_TOL = 1e-7  # [rad/um per nm] a refined point counts as stationary only if |grad Delta_k| < this
+# The maps (sfg2d_maps), their 2D flat points (sfg2d_flat_points: grad Delta_k = 0, with the edge / anticrossing /
+# under-resolution checks set by the SFG2D_* constants at the top) and the map plot (plot_sfg2d_map: inferno, poling-
+# period contours and colorbar axis, lambda_1 = lambda_2 diagonal, flat points as X's) are in analyze_sfg_common.py, as
+# for analyze_airclad_sims.py section 11. sfg2d_geometry_job (ibid.) does all three for one geometry; run_jobs
+# (analyze_sims_common.py) runs one per geometry in SFG2D_N_WORKERS worker processes
+
+
+def sfg2d_dir(t_LN_nm):
+    """Output subfolder of one t_LN's 2D-SFG figures (created if missing)."""
+    sub_dir = os.path.join(SFG2D_DIR, f"tLN{t_LN_nm}nm")
+    os.makedirs(sub_dir, exist_ok=True)
+    return sub_dir
+
+
+def sfg2d_label(t_LN_nm, W_wg_nm, t_undercut_nm):
+    """The geometry part of the 2D-SFG figure titles."""
+    return rf"$t_{{LN}}$ = {t_LN_nm} nm, $W_{{wg}}$ = {W_wg_nm} nm, $t_{{undercut}}$ = {t_undercut_nm} nm, airclad"
+
+
+def sfg2d_workers():
+    """Worker processes for sections 7-8: SFG2D_N_WORKERS (at most one per CPU), or none (1) to show the figures."""
+    return 1 if SHOW_SFG2D_FIGS else min(SFG2D_N_WORKERS, os.cpu_count() or 1)
+
+
+def workers_note(n_workers, seconds):
+    """'computed in <s> s (<n> worker processes)' for the section summaries."""
+    return f"computed in {seconds:.0f} s (" + (f"{n_workers} worker processes)" if n_workers > 1 else "in this process)")
+
+
+for _fig in globals().get("SFG2D_MAP_FIGS", {}).values():  # re-running this cell: close the previous run's figures
+    plt.close(_fig)
+SFG2D_MAP_FIGS = {}
+_map_job = partial(sfg2d_geometry_job, lam_grid_nm=LAM2D_NM, stitch=STITCH_SEAMS, edge_margin_nm=SFG2D_EDGE_MARGIN_NM,
+                   te_frac_min=SFG2D_TE_FRAC_MIN, ng_gap_max=SFG2D_NG_GAP_MAX, merge_nm=FLAT2D_MERGE_NM,
+                   grad_tol=FLAT2D_GRAD_TOL, label_step_um=SFG2D_PERIOD_LABEL_STEP_UM,
+                   fine_step_um=SFG2D_PERIOD_FINE_STEP_UM, dpi=DPI, keep_fig=SHOW_SFG2D_FIGS)
+_map_jobs = [(GEOMS.loc[(t_LN, W, U), "fpath_tracks"], sfg2d_label(t_LN, W, U),  # (tracks file, title, figure path)
+              os.path.join(sfg2d_dir(t_LN), f"sfg2d_delta_k_TE00_tLN{t_LN}nm_W{W}nm_undercut{U}nm_airclad.svg")
+              if SAVE_FIGS else None) for t_LN, W, U in GEOMS.index]
+_t0, _n_workers = time.time(), sfg2d_workers()
+flat2d_rows, flat2d_dropped = [], []
+for (t_LN, W, U), (flat2d, _dropped, fig) in zip(GEOMS.index, run_jobs(_map_job, _map_jobs, _n_workers)):
+    flat2d_dropped += [(t_LN, W, U, *p) for p in _dropped]
+    flat2d_rows.append(flat2d.assign(t_LN_nm=t_LN, W_wg_nm=W, t_undercut_nm=U))
+    if fig is not None:  # SHOW_SFG2D_FIGS
+        SFG2D_MAP_FIGS[(t_LN, W, U)] = fig
+print(f"2D-SFG maps and flat points of {len(GEOMS)} geometries {workers_note(_n_workers, time.time() - _t0)}")
+_cols = GEOM_KEYS + FLAT2D_COLUMNS
+SFG2D_FLAT = pd.concat([f for f in flat2d_rows if len(f)] or [pd.DataFrame(columns=_cols)], ignore_index=True)[_cols]
+SFG2D_SETTINGS = (SFG2D_STEP_NM, SFG2D_EDGE_MARGIN_NM, SFG2D_TE_FRAC_MIN, SFG2D_NG_GAP_MAX, STITCH_SEAMS)  # section 8
+if SHOW_SFG2D_FIGS:
+    plt.show()
+
+_off_diag = np.abs(SFG2D_FLAT["lam1_nm"] - SFG2D_FLAT["lam2_nm"]) > 1
+print(f"2D SFG: {len(SFG2D_FLAT)} reliable flat points (grad Delta_k = 0) in {SFG2D_FLAT.groupby(GEOM_KEYS).ngroups} "
+      f"of {len(GEOMS)} geometries, {_off_diag.sum()} of them off the lambda_1 = lambda_2 (SHG) diagonal")
+if len(SFG2D_FLAT):
+    print_tables(SFG2D_FLAT.groupby(GEOM_KEYS).size().reindex(GEOMS.index, fill_value=0),
+                 "Number of reliable 2D flat points (each gets a transfer function in section 8)")
+    _best = SFG2D_FLAT[SFG2D_FLAT["best"].astype(bool)].set_index(GEOM_KEYS)
+    print_tables(_best.apply(lambda r: f"{r['lam1_nm']:.0f}/{r['lam2_nm']:.0f}", axis=1),
+                 "lambda_1/lambda_2 of the best 2D flat point (black X) [nm] (NaN: no reliable flat point)")
+    if _off_diag.any():
+        print("\n2D flat points off the lambda_1 = lambda_2 diagonal (non-degenerate SFG, lambda_1 < lambda_2):")
+        print(SFG2D_FLAT[_off_diag][GEOM_KEYS + ["lam1_nm", "lam2_nm", "lam3_nm", "period_um", "te_frac_min",
+                                                 "region_extent_nm", "best"]]
+              .round({"lam1_nm": 1, "lam2_nm": 1, "lam3_nm": 1, "period_um": 3, "te_frac_min": 2, "region_extent_nm": 0})
+              .to_string(index=False))
+        print("(region_extent_nm: size of the connected flat region the point represents; large = an extended flat "
+              "valley)")
+    print("(diagonal points use the group index of the interpolated n_eff; section 2b's SHG flat points use a separate "
+          "spline of the solver n_g, so where Delta_k is very flat the two can differ by ~15 nm)")
+if flat2d_dropped:
+    print(f"NOTE: {len(flat2d_dropped)} sign changes of grad Delta_k without a common zero (not flat points) dropped, "
+          f"(t_LN, W_wg, t_undercut, lambda_1, lambda_2) e.g. {flat2d_dropped[:5]}")
+if not (SAVE_FIGS or SHOW_SFG2D_FIGS):
+    print("section 7: SAVE_FIGS and SHOW_SFG2D_FIGS are both False, so no 2D-SFG maps were made")
+if SAVE_FIGS:
+    print(f"saved {len(GEOMS)} 2D-SFG Delta_k maps to {SFG2D_DIR}{os.sep}tLN<t_LN>nm")
+
+
+#%% 8. 2D SFG transfer functions: at each 2D flat point, the shorter wavelength fixed and the longer one tuned
+SFG2D_TF_STEP_NM = 0.1  # coarse grid of the tuned wavelength [nm] (refined where the transfer function is non-zero)
+LAM2D_TF_NM = np.linspace(LAM_SOLVED_NM[0], LAM_SOLVED_NM[1],
+                          int(round((LAM_SOLVED_NM[1] - LAM_SOLVED_NM[0]) / SFG2D_TF_STEP_NM)) + 1)
+# sfg2d_transfer (Delta_k_QPM = 0 at the flat point; the shorter wavelength fixed, the longer one tuned over
+# LAM2D_TF_NM) and plot_sfg2d_transfer (zoomed to the peak, lambda_3 on top, grey bands where a wave is on a TE/TM
+# anticrossing): analyze_sfg_common.py, as for analyze_airclad_sims.py section 12. sfg2d_device_job (ibid.) computes,
+# plots and saves one device; run_jobs runs one per device in SFG2D_N_WORKERS worker processes
+
+
+def sfg2d_tf_name(dev):
+    """File name of one 2D-SFG device's transfer-function figure (a SFG2D_DEVICES row, or a dict with its columns)."""
+    return (f"sfg2d_transfer_TE00_tLN{dev['t_LN_nm']}nm_W{dev['W_wg_nm']}nm_undercut{dev['t_undercut_nm']}nm_fixed-"
+            f"{dev['lam_fixed_nm']:.1f}nm_Lpol{L_POL_MM:g}mm_airclad.svg")
+
+
+if SFG2D_SETTINGS != (SFG2D_STEP_NM, SFG2D_EDGE_MARGIN_NM, SFG2D_TE_FRAC_MIN, SFG2D_NG_GAP_MAX, STITCH_SEAMS):
+    raise RuntimeError("2D-SFG constants or STITCH_SEAMS changed since section 7 found the flat points: re-run section 7")
+for _fig in globals().get("SFG2D_TF_FIGS", {}).values():  # re-running this cell: close the previous run's figures
+    plt.close(_fig)
+SFG2D_TF_FIGS = {}
+if SAVE_FIGS:  # this L_pol's transfer plots from earlier runs: their fixed wavelengths may differ now (stale)
+    stale = glob.glob(os.path.join(glob.escape(SFG2D_DIR), "tLN*nm", f"sfg2d_transfer_TE00_tLN*nm_W*nm_undercut*nm_"
+                                                                      f"fixed-*nm_Lpol{L_POL_MM:g}mm_airclad.svg"))
+    for f in stale:
+        os.remove(f)
+    if stale:
+        print(f"removed {len(stale)} 2D-SFG transfer plots (L_pol = {L_POL_MM:g} mm) from an earlier run before saving")
+_tf_job = partial(sfg2d_device_job, L_um=L_POL_UM, lam_tf_nm=LAM2D_TF_NM, stitch=STITCH_SEAMS,
+                  te_frac_min=SFG2D_TE_FRAC_MIN, ng_gap_max=SFG2D_NG_GAP_MAX, L_pol_mm=L_POL_MM,
+                  curve_col="t_undercut_nm", legend_title=UC_LEGEND_TITLE, dpi=DPI, keep_fig=SHOW_SFG2D_FIGS)
+_tf_jobs = []  # one per 2D flat point: (tracks file, flat point, device keys, title, color, figure path)
+for _, fp in SFG2D_FLAT.iterrows():
+    t_LN, W, U = (int(fp[k]) for k in GEOM_KEYS)
+    keys = {"t_LN_nm": t_LN, "W_wg_nm": W, "t_undercut_nm": U, "x_point": "black" if fp["best"] else "red"}
+    # sfg2d_transfer fixes lambda_1 of the flat point (the shorter wavelength): it names the figure
+    path = (os.path.join(sfg2d_dir(t_LN), sfg2d_tf_name({**keys, "lam_fixed_nm": float(fp["lam1_nm"])}))
+            if SAVE_FIGS else None)
+    _tf_jobs.append((GEOMS.loc[(t_LN, W, U), "fpath_tracks"], fp, keys, sfg2d_label(t_LN, W, U),
+                     undercut_colors([U])[U], path))
+_t0, _n_workers = time.time(), sfg2d_workers()
+sfg2d_rows, SFG2D_CURVES = [], []  # SFG2D_CURVES[i]: the transfer function of SFG2D_DEVICES row i
+for i, (row, curve, fig) in enumerate(run_jobs(_tf_job, _tf_jobs, _n_workers)):
+    sfg2d_rows.append(row)
+    SFG2D_CURVES.append(curve)
+    if fig is not None:  # SHOW_SFG2D_FIGS
+        SFG2D_TF_FIGS[i] = fig
+SFG2D_DEVICES = pd.DataFrame(sfg2d_rows)
+if SHOW_SFG2D_FIGS:
+    plt.show()
+print(f"2D-SFG transfer functions of {len(SFG2D_DEVICES)} devices {workers_note(_n_workers, time.time() - _t0)}")
+if SAVE_FIGS:
+    print(f"saved {len(SFG2D_DEVICES)} 2D-SFG transfer-function figures to {SFG2D_DIR}{os.sep}tLN<t_LN>nm")
+elif not SHOW_SFG2D_FIGS:
+    print("section 8: SAVE_FIGS and SHOW_SFG2D_FIGS are both False, so no 2D-SFG transfer-function figures were made")
+
+if len(SFG2D_DEVICES):
+    print(f"2D SFG, L_pol = {L_POL_MM:g} mm: {len(SFG2D_DEVICES)} devices (one per 2D flat point; shorter wavelength "
+          f"fixed, longer one tuned), {(SFG2D_DEVICES['x_point'] == 'red').sum()} of them at red X's")
+    _black2d = SFG2D_DEVICES[SFG2D_DEVICES["x_point"] == "black"].set_index(GEOM_KEYS)
+    print_tables(_black2d["period_um"].round(3), "Poling period of the device poled at the best 2D flat point [um]")
+    print_tables(_black2d["fwhm_long_nm"].round(1), "FWHM (tuned wavelength) of the device poled at the best 2D flat "
+                 "point [nm] (NaN: no flat point, or the main lobe runs off the tunable range)")
+    if (SFG2D_DEVICES["samples_per_fwhm"] < 20).any():
+        print("WARNING: some 2D-SFG peaks have < 20 samples across their FWHM: lower TF_PHASE_STEP (analyze_sims_common.py)")
+    if SFG2D_DEVICES["fwhm_long_nm"].isna().any():
+        print(f"NOTE: {SFG2D_DEVICES['fwhm_long_nm'].isna().sum()} devices have NaN FWHM: the main lobe runs off the "
+              "tunable range (400-2000 nm, lambda_3 >= 400 nm, TE00 cutoff); their plots give a lower bound")
+    _multi2d = SFG2D_DEVICES[SFG2D_DEVICES["n_lobes_above_half"] > 1]
+    if len(_multi2d):
+        print(f"NOTE: {len(_multi2d)} devices also phase-match other tuned wavelengths (n_lobes_above_half > 1)")
+    _unrel = SFG2D_DEVICES[~SFG2D_DEVICES["main_lobe_reliable"]]
+    if len(_unrel):
+        print(f"NOTE: the main lobe of {len(_unrel)} devices crosses a TE/TM anticrossing (grey bands in their plots), so "
+              "its shape and FWHM are uncertain: (t_LN, W_wg, t_undercut, fixed lambda)",
+              [(t, W, U, round(l, 1)) for t, W, U, l in _unrel[GEOM_KEYS + ["lam_fixed_nm"]].itertuples(index=False)])
+else:
+    print("2D SFG: no flat points, so no transfer functions")
+
+if SAVE_TABLES:
+    os.makedirs(OUT_DIR, exist_ok=True)
+    SFG2D_FLAT.to_csv(os.path.join(OUT_DIR, "sfg2d_flat_points_TE00_airclad_undercut.csv"), index=False,
+                      float_format="%.8g")
+    _name = f"sfg2d_transfer_devices_Lpol{L_POL_MM:g}mm_airclad_undercut.csv"
+    SFG2D_DEVICES.to_csv(os.path.join(OUT_DIR, _name), index=False, float_format="%.8g")
+    print(f"saved sfg2d_flat_points_TE00_airclad_undercut.csv ({len(SFG2D_FLAT)} rows) and {_name} "
+          f"({len(SFG2D_DEVICES)} rows) to {OUT_DIR}")
