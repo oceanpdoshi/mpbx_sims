@@ -15,6 +15,12 @@
    toggle, t_clad 0 / inf / unetched == RibGeometry, coat area and indices of the smoothed ε, multi
    pixels only at corners, x-mirror symmetry, thin-coat warning, n_eff ordered air < conformal <
    fully clad, HDF5 round trip
+10. slot pairs (RibGeometrySlot / SlotUndercut / SlotConformalClad): 21 layouts (separate, overlapping
+   or merged ridges; slab / full etch; air / planar / fully clad; trench / V-groove undercut; a coat
+   lining or filling the slot; 90° walls) on even and odd Nx: smoothed ε vs an analytic material map,
+   x-mirror symmetry, multi pixels only at corners, outline and cut_edges, t_gap = 0 == the single
+   ridge, constructor rules, make_geometry toggle, slot warning, plot_index_map, a slot mode's Ex
+   peaks in the slot, HDF5 round trip
 """
 import os
 import sys
@@ -373,6 +379,288 @@ check("n_eff: air clad < conformal SiO2 < fully clad (SiO2 replacing air raises 
       all(neff["air"][p] < neff["conformal"][p] < neff["fully clad"][p] for p in ("TE", "TM")),
       "; ".join(f"{p}: {neff['air'][p]:.5f} < {neff['conformal'][p]:.5f} < {neff['fully clad'][p]:.5f}"
                 for p in ("TE", "TM")))
+
+# 10 ------------------------------------------------------------------------------------
+# Slot pairs (RibGeometrySlot, RibGeometrySlotUndercut, RibGeometrySlotConformalClad): two ridges
+# t_gap apart, center to center. The smoothed ε is checked against an analytic material map written
+# here from the geometry's definition (not from its mpbx shapes).
+import json
+import math
+
+import matplotlib
+matplotlib.use("Agg")                   # (only the plot_index_map smoke test below draws)
+import matplotlib.pyplot as plt
+
+I_LN, I_SIO2, I_AIR = 0, 1, 2
+
+
+def slot_material(g, X, Y):
+    """Analytic material (0 LN, 1 SiO2, 2 air) of a slot-pair geometry at points (X, Y)."""
+    th = math.radians(g.sidewall_deg)
+    cot = 0.0 if g.sidewall_deg >= 90 else 1.0 / math.tan(th)
+    c = 0.5 * g.t_gap
+
+    def pair(y_b, h, w_b):              # the two trapezoids (base w_b at y_b, height h) at x = ±c
+        hw = 0.5 * w_b - (Y - y_b) * cot
+        return (Y >= y_b) & (Y <= y_b + h) & ((np.abs(X - c) <= hw) | (np.abs(X + c) <= hw))
+
+    etch = g.etch_depth
+    y0, t_slab = g.y0, g.t_ln - etch
+    y_slab = y0 + t_slab
+    w_base = g.w_top + 2 * etch * cot
+    ln = (Y >= y0) & (Y <= y_slab) & (t_slab > 0)
+    if etch > 0:
+        ln |= pair(y_slab, etch, w_base)
+    if isinstance(g, R.RibGeometrySlotUndercut):
+        hp = 0.5 * w_base + (y0 - Y) * cot
+        sio2 = (Y <= y0 - g.t_undercut) | ((Y <= y0) & ((np.abs(X - c) <= hp) | (np.abs(X + c) <= hp)))
+    elif isinstance(g, R.RibGeometrySlotConformalClad) and etch > 0 and 0 < g.t_clad < np.inf:
+        t = g.t_clad
+        w_cb = w_base + 2 * t * math.tan(0.5 * th)      # the mitered outer trapezoid of one ridge's coat
+        sio2 = (Y <= y_slab + t) | pair(y_slab + t, etch, w_cb)
+    elif np.isinf(g.t_clad):
+        sio2 = np.ones_like(ln)
+    else:
+        sio2 = Y <= (y0 + g.t_ln + g.t_clad if g.t_clad > 0 else y0)
+    return np.where(ln, I_LN, np.where(sio2, I_SIO2, I_AIR))
+
+
+def lattice(grid, ss, corners):
+    """Sub-pixel points of every pixel, (X, Y) of shape (Nx, Ny, k, k): the (ss+1)² lattice through
+    its corners (``corners``), or the ss² sub-pixel centers."""
+    xs, ys = R.grid_coords(grid)
+    dx, dy = grid.Lx / grid.Nx, grid.Ly / grid.Ny
+    o = np.linspace(-0.5, 0.5, ss + 1) if corners else (np.arange(ss) + 0.5) / ss - 0.5
+    return np.broadcast_arrays(xs[:, None, None, None] + o[None, None, :, None] * dx,
+                               ys[None, :, None, None] + o[None, None, None, :] * dy)
+
+
+lam_s = 1.55
+n_e_s, n_o_s = R.ln_indices(lam_s)
+ezz_mat = np.array([n_o_s ** 2, R.sio2_index(lam_s) ** 2, 1.0])         # ε_zz of LN (lab z = crystal Y), SiO2, air
+th70 = math.radians(70.0)
+wb2, wb4 = 0.4 + 2 * 0.2 / math.tan(th70), 0.4 + 2 * 0.4 / math.tan(th70)   # w_base: etch 0.2 / 0.4, 70°
+P2 = dict(t_ln=0.4, etch_depth=0.2, w_top=0.4, sidewall_deg=70.0)       # the example plots' ridges
+P4 = dict(t_ln=0.4, etch_depth=0.4, w_top=0.4, sidewall_deg=70.0)
+CC = dict(P2, t_clad=0.03)
+wcb, wct = wb2 + 0.06 * math.tan(0.5 * th70), 0.4 + 0.06 * math.tan(0.5 * th70)
+slot_cases = [
+    ("Slot split, slab, planar SiO2", R.RibGeometrySlot(**P2, t_clad=0.4, t_gap=wb2 + 0.2), "split"),
+    ("Slot notch, slab, air", R.RibGeometrySlot(**P2, t_clad=0.0, t_gap=0.5 * (0.4 + wb2)), "notch"),
+    ("Slot touching bases, slab, air", R.RibGeometrySlot(**P2, t_clad=0.0, t_gap=wb2), "notch"),
+    ("Slot merged, slab, fully clad", R.RibGeometrySlot(**P2, t_clad=np.inf, t_gap=0.3), "merged"),
+    ("Slot split, full etch, planar SiO2", R.RibGeometrySlot(**P4, t_clad=0.3, t_gap=wb4 + 0.15), "split"),
+    ("Slot notch, full etch, air", R.RibGeometrySlot(**P4, t_clad=0.0, t_gap=0.55), "notch"),
+    ("Slot notch, full etch, fully clad", R.RibGeometrySlot(**P4, t_clad=np.inf, t_gap=0.55), "notch"),
+    ("Slot split, 90° walls, air", R.RibGeometrySlot(t_ln=0.4, etch_depth=0.25, w_top=0.4, sidewall_deg=90.0,
+                                                    t_clad=0.0, t_gap=0.613), "split"),
+    ("Slot unetched film", R.RibGeometrySlot(t_ln=0.4, etch_depth=0.0, w_top=0.4, t_clad=0.3, t_gap=0.7), "film"),
+    ("SlotUndercut trench", R.RibGeometrySlotUndercut(**P4, t_undercut=0.05, t_gap=wb4 + 0.2), "split"),
+    ("SlotUndercut V groove (t_undercut_max)",
+     R.RibGeometrySlotUndercut(**P4, t_undercut=0.1 * math.tan(th70), t_gap=wb4 + 0.2), "split"),
+    ("SlotUndercut 90° walls, deep", R.RibGeometrySlotUndercut(t_ln=0.4, w_top=0.4, sidewall_deg=90.0,
+                                                              t_undercut=0.5, t_gap=0.613), "split"),
+    ("SlotUndercut t_undercut = 0", R.RibGeometrySlotUndercut(**P4, t_undercut=0.0, t_gap=wb4 + 0.2), "split"),
+    ("SlotCC split, slot air trapezoid", R.RibGeometrySlotConformalClad(**CC, t_gap=wb2 + 0.2), "split"),
+    ("SlotCC split, slot air triangle", R.RibGeometrySlotConformalClad(**CC, t_gap=0.5 * (wb2 + wcb)), "split"),
+    ("SlotCC notch, slot air triangle", R.RibGeometrySlotConformalClad(**CC, t_gap=0.5 * (wct + wb2)), "notch"),
+    ("SlotCC notch, coat fills the slot", R.RibGeometrySlotConformalClad(**CC, t_gap=0.5 * (0.4 + wct)), "notch"),
+    ("SlotCC split, coat fills the slot", R.RibGeometrySlotConformalClad(**dict(P2, t_clad=0.25),
+                                                                         t_gap=wb2 + 0.05), "split"),
+    ("SlotCC merged", R.RibGeometrySlotConformalClad(**CC, t_gap=0.3), "merged"),
+    ("SlotCC full etch, slot air", R.RibGeometrySlotConformalClad(**P4, t_clad=0.03, t_gap=wb4 + 0.2), "split"),
+    ("SlotCC 90° walls", R.RibGeometrySlotConformalClad(t_ln=0.4, etch_depth=0.25, w_top=0.4, sidewall_deg=90.0,
+                                                        t_clad=0.03, t_gap=0.613), "split"),
+]
+layouts = [(name, g.ridge_layout, want) for name, g, want in slot_cases if g.ridge_layout != want]
+check("slot pairs: ridge_layout of the test cases (split / notch / merged / film)", not layouts, str(layouts))
+cc_air = {name: g._slot_air() is not None for name, g, _ in slot_cases if "SlotCC" in name}
+check("SlotCC: air left in the slot exactly where expected",
+      cc_air == {"SlotCC split, slot air trapezoid": True, "SlotCC split, slot air triangle": True,
+                 "SlotCC notch, slot air triangle": True, "SlotCC notch, coat fills the slot": False,
+                 "SlotCC split, coat fills the slot": False, "SlotCC merged": False,
+                 "SlotCC full etch, slot air": True, "SlotCC 90° walls": True}, str(cc_air))
+
+# Each case on an even- and an odd-Nx grid (the parity solves need odd Nx), interfaces 1/3 px off
+# pixel centers. (90° walls exactly ON a pixel-corner line are classified by round-off, for a single
+# RibGeometry as well, so the 90° cases keep their walls off the lattice.)
+grids = {"even Nx": R.make_grid(2.4, 1.6, 0.01), "odd Nx": R.make_grid(2.41, 1.6, 0.01, odd_x=True)}
+res = []
+for name, gc, _ in slot_cases:
+    for gname, grid in grids.items():
+        ga = R.align_to_grid(gc, grid, frac=1 / 3, warn=False)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            diel_s = R.RibDielectric(ga, grid)
+        eps_s = np.asarray(diel_s.at(lam_s)["eps"])
+        ezz_s = eps_s[2, 2]
+        xs, ys = R.grid_coords(grid)
+        dx, dy = grid.Lx / grid.Nx, grid.Ly / grid.Ny
+        # (a) a pixel whose corners and 9x9 sub-lattice are all one material must hold exactly its ε
+        m = slot_material(ga, *lattice(grid, 8, True))
+        uniform = (m == m[..., :1, :1]).all(axis=(2, 3))
+        bad_u = int((np.abs(ezz_s - ezz_mat[m[..., 0, 0]]) > 1e-9)[uniform].sum())
+        # (b) ε_zz (tangential to every interface: the area average) integrated vs a 16x16 supersampling
+        e_ss = ezz_mat[slot_material(ga, *lattice(grid, 16, False))].mean(axis=(2, 3))
+        rel = abs((ezz_s - e_ss).sum()) / (e_ss - 1).sum()
+        # (c) x-mirror symmetry; (d) 3-shape ("multi", corner-averaged) pixels only at outline vertices
+        mir = (grid.Nx - np.arange(grid.Nx)) % grid.Nx                  # pixel of -x (periodic window)
+        sgn = np.array([-1.0, 1.0, 1.0])                                # ε_ij(-x) = s_i s_j ε_ij(x)
+        asym = max(float(np.abs(eps_s[i, j] - sgn[i] * sgn[j] * eps_s[i, j][mir]).max())
+                   for i in range(3) for j in range(3))
+        kind = np.asarray(diel_s.plan.kind).reshape(grid.Nx, grid.Ny)
+        iv, jv = np.nonzero(kind == 3)
+        lines = ga.outline((xs[0], xs[-1]))
+        verts = np.concatenate([np.stack([x, y], 1) for x, y in lines])
+        if ga.t_slab == 0 and ga.t_clad > 0 and not getattr(ga, "has_shell", False):   # RibGeometry's reference
+            lines = [(x, y) for x, y in lines if not (len(x) == 2 and x[0] == xs[0] and x[1] == xs[-1])]  # line y0
+        far = [(xs[i], ys[j]) for i, j in zip(iv, jv)
+               if np.min(np.hypot(verts[:, 0] - xs[i], verts[:, 1] - ys[j])) > 1.5 * max(dx, dy)]
+        # (e) the outline: vertices and segment midpoints on a material boundary (two materials within 0.1 nm)
+        pts = np.concatenate([np.concatenate([np.stack([x, y], 1), 0.5 * (np.stack([x, y], 1)[1:] + np.stack([x, y], 1)[:-1])])
+                              for x, y in lines])
+        ang = np.linspace(0, 2 * np.pi, 16, endpoint=False)
+        probe = slot_material(ga, pts[:, :1] + 1e-4 * np.cos(ang), pts[:, 1:] + 1e-4 * np.sin(ang))
+        off_line = int((probe.min(1) == probe.max(1)).sum())
+        # (f) cut_edges: the material changes along horizontal lines at 7 heights
+        xf = np.linspace(xs[0], xs[-1], 200001)
+        bad_cut = []
+        for yc in np.linspace(ga.y_sub - 0.03, (ga.y_clad_top if 0 < ga.t_clad < np.inf else ga.y_top) + 0.03, 7)[1:-1]:
+            mm = slot_material(ga, xf, np.full_like(xf, yc))
+            got, want = np.array(ga.cut_edges(yc)), xf[np.flatnonzero(mm[1:] != mm[:-1])]
+            if len(got) != len(want) or (len(got) and np.abs(got - want).max() > 2 * (xf[1] - xf[0])):
+                bad_cut.append((round(float(yc), 4), np.round(got, 4).tolist(), np.round(want, 4).tolist()))
+        res.append(dict(name=name, grid=gname, bad_u=bad_u, rel=rel, asym=asym, multi=len(iv), far=far,
+                        off_line=off_line, bad_cut=bad_cut))
+        print(f"   {name:40s} {gname:7s} non-matching uniform px {bad_u}, ∫ε_zz rel {rel:.1e}, mirror {asym:.1e}, "
+              f"multi {len(iv)} ({len(far)} off corners), outline pts off boundary {off_line}, cut mismatches {len(bad_cut)}")
+check("slot pairs: every pixel the analytic map holds one material in has exactly its ε (21 cases x even / odd Nx)",
+      all(r["bad_u"] == 0 for r in res), str([(r["name"], r["grid"], r["bad_u"]) for r in res if r["bad_u"]]))
+check("slot pairs: ∫ε_zz matches a 16x16 supersampling of the analytic geometry (rel < 1e-3)",
+      max(r["rel"] for r in res) < 1e-3, f"max rel {max(r['rel'] for r in res):.1e}")
+check("slot pairs: smoothed ε is x-mirror symmetric, all tensor components (even and odd Nx)",
+      max(r["asym"] for r in res) < 1e-12,
+      f"max |Δε| = {max(r['asym'] for r in res):.1e}")
+check("slot pairs: multi pixels only at geometry corners (outline vertices)", not any(r["far"] for r in res),
+      f"max {max(r['multi'] for r in res)} multi px; off corners: {[(r['name'], r['far']) for r in res if r['far']]}")
+check("slot pairs: outline() vertices / midpoints all on material boundaries", not any(r["off_line"] for r in res),
+      str([(r["name"], r["off_line"]) for r in res if r["off_line"]]))
+check("slot pairs: cut_edges() == the material changes along horizontal cuts", not any(r["bad_cut"] for r in res),
+      str([(r["name"], r["bad_cut"][:1]) for r in res if r["bad_cut"]])[:400])
+
+# The single-ridge limits: t_gap = 0 is exactly the parent class's ε; a SlotConformalClad without a
+# shell is exactly the RibGeometrySlot with that t_clad.
+grid = R.make_grid(2.4, 1.6, 0.01)
+same = []
+for a, b in ((R.RibGeometrySlot(**P2, t_clad=0.4, t_gap=0.0), R.RibGeometry(**P2, t_clad=0.4)),
+             (R.RibGeometrySlot(**P4, t_clad=0.0, t_gap=0.0), R.RibGeometry(**P4, t_clad=0.0)),
+             (R.RibGeometrySlot(**P2, t_clad=np.inf, t_gap=0.0), R.RibGeometry(**P2, t_clad=np.inf)),
+             (R.RibGeometrySlotConformalClad(**CC, t_gap=0.0), R.RibGeometryConformalClad(**CC)),
+             (R.RibGeometrySlotConformalClad(**dict(P2, t_clad=0.0), t_gap=0.8), R.RibGeometrySlot(**P2, t_clad=0.0, t_gap=0.8)),
+             (R.RibGeometrySlotConformalClad(**dict(P2, t_clad=np.inf), t_gap=0.8), R.RibGeometrySlot(**P2, t_clad=np.inf, t_gap=0.8))):
+    same.append(np.array_equal(R.RibDielectric(a, grid).at(1.0)["eps"], R.RibDielectric(b, grid).at(1.0)["eps"]))
+check("slot pairs: t_gap = 0 == the single ridge (Slot, SlotConformalClad); no coat == RibGeometrySlot (bit-exact ε)",
+      all(same), str(same))
+
+# Constructor rules and the make_geometry toggle
+bad = []
+for label, mk in (("t_gap < 0", lambda: R.RibGeometrySlot(t_gap=-0.1)),
+                  ("t_gap inf", lambda: R.RibGeometrySlot(t_gap=np.inf)),
+                  ("t_gap NaN", lambda: R.RibGeometrySlot(t_gap=np.nan)),
+                  ("undercut, bases touch", lambda: R.RibGeometrySlotUndercut(**P4, t_undercut=0.0, t_gap=wb4)),
+                  ("undercut, ridges overlap", lambda: R.RibGeometrySlotUndercut(**P4, t_undercut=0.0, t_gap=0.5)),
+                  ("undercut, 90° walls 0.5 pm apart", lambda: R.RibGeometrySlotUndercut(
+                      t_ln=0.4, w_top=0.4, sidewall_deg=90.0, t_undercut=0.1, t_gap=0.4000005)),
+                  ("undercut past the V", lambda: R.RibGeometrySlotUndercut(**P4, t_undercut=0.1 * math.tan(th70) + 1e-6,
+                                                                            t_gap=wb4 + 0.2)),
+                  ("undercut with a slab", lambda: R.RibGeometrySlotUndercut(**P2, t_undercut=0.01, t_gap=1.0)),
+                  ("undercut with a cladding", lambda: R.RibGeometrySlotUndercut(**P4, t_clad=0.1, t_undercut=0.01, t_gap=1.0)),
+                  ("coat t_clad < 0", lambda: R.RibGeometrySlotConformalClad(t_clad=-0.1, t_gap=1.0)),
+                  ("make_geometry t_gap 'wide'", lambda: R.make_geometry(t_gap="wide"))):
+    try:
+        mk()
+        bad.append(label)
+    except ValueError:
+        pass
+try:
+    R.RibGeometrySlot()
+    bad.append("t_gap missing")
+except TypeError:
+    pass
+lim = R.RibGeometrySlotUndercut(**P4, t_undercut=0.0, t_gap=wb4 + 0.2).t_undercut_max
+ok_lim = (abs(lim - 0.1 * math.tan(th70)) < 1e-12
+          and R.RibGeometrySlotUndercut(**P4, t_undercut=lim, t_gap=wb4 + 0.2).w_groove_bottom < 1e-12
+          and R.RibGeometrySlotUndercut(t_ln=0.4, w_top=0.4, sidewall_deg=90.0, t_undercut=5.0, t_gap=0.41).t_undercut_max == np.inf)
+check("slot pairs reject t_gap < 0 / inf / NaN / missing, intersecting or touching undercut ridges, an undercut past "
+      "the V groove, a slab or cladding under an undercut, t_clad < 0; accept t_undercut_max exactly and 90° walls",
+      not bad and ok_lim, f"accepted: {bad}; t_undercut_max = {lim:.6f} µm")
+base = dict(t_ln=0.4, w_top=0.4, sidewall_deg=70.0)
+kinds = [type(R.make_geometry(**dict(base, **p))).__name__ for p in (
+    dict(t_gap=0.9), dict(t_gap=0.9, t_clad=0.0, t_undercut=0.05), dict(t_gap=0.9, t_clad=0.05, conformal_clad=True),
+    dict(t_gap="0.9"), dict(t_gap=b"0.9"), dict(t_gap=0), dict(t_gap=None), dict(t_gap=float("nan")), dict(t_gap=""),
+    dict(t_gap=0.9, t_clad=0.0, t_undercut=0), dict(t_gap=0, t_clad=0.0, t_undercut=0.05))]
+want = (["RibGeometrySlot", "RibGeometrySlotUndercut", "RibGeometrySlotConformalClad", "RibGeometrySlot",
+         "RibGeometrySlot"] + ["RibGeometry"] * 4 + ["RibGeometrySlot", "RibGeometryUndercut"])
+rt_ok = all(type(R.make_geometry(**json.loads(json.dumps(g.as_dict())))) is type(g)
+            and R.make_geometry(**json.loads(json.dumps(g.as_dict()))) == g
+            for _, g, _ in slot_cases if getattr(g, "t_undercut", 1) > 0)       # (t_undercut = 0: a RibGeometrySlot)
+check("make_geometry: t_gap > 0 -> the slot version of the rib / undercut / conformal class (number, string, "
+      "bytes), 0 / None / NaN / '' -> single ridge; as_dict -> JSON -> make_geometry round trip of the slot cases",
+      kinds == want and rt_ok, str(kinds) if kinds != want else f"round trip {rt_ok}")
+u0 = R.RibGeometrySlotUndercut(**P4, t_undercut=0.0, t_gap=wb4 + 0.2)
+check("SlotUndercut t_undercut = 0 == the air-clad fully etched RibGeometrySlot (bit-exact ε; make_geometry returns that)",
+      np.array_equal(R.RibDielectric(u0, grid).at(1.0)["eps"],
+                     R.RibDielectric(R.RibGeometrySlot(**P4, t_clad=0.0, t_gap=wb4 + 0.2), grid).at(1.0)["eps"])
+      and type(R.make_geometry(**u0.as_dict())) is R.RibGeometrySlot)
+uc_t = R.make_geometry(t_ln=0.4, w_top=0.4, sidewall_deg=70.0, t_undercut=0.05, t_gap=1.0)
+check("slot pairs: replace(t_ln=...) keeps the undercut pair fully etched; replace keeps t_gap",
+      uc_t.replace(t_ln=0.5).etch_depth == 0.5 and uc_t.replace(w_top=0.3).t_gap == 1.0, uc_t.describe()[:70])
+
+# Resolution warning: a slot (or the air left in a coated slot) narrower than dx
+g_w = R.make_grid(2.4, 1.6, 0.01)
+msgs = {}
+for label, gw in (("5 nm slot", R.RibGeometrySlot(**P2, t_clad=0.0, t_gap=0.405)),
+                  ("200 nm slot", R.RibGeometrySlot(**P2, t_clad=0.0, t_gap=wb2 + 0.2)),
+                  ("5 nm slot filled by the coat", R.RibGeometrySlotConformalClad(**CC, t_gap=0.405)),
+                  ("5 nm air left in a coated slot", R.RibGeometrySlotConformalClad(**CC, t_gap=wct + 0.005))):
+    with warnings.catch_warnings(record=True) as ws:
+        warnings.simplefilter("always")
+        R.RibDielectric(gw, g_w)
+    msgs[label] = sum("narrower than the horizontal pitch" in str(x.message) for x in ws)
+check("slot pairs: warn when the slot (or the air left in a coated slot) is narrower than dx",
+      msgs == {"5 nm slot": 1, "200 nm slot": 0, "5 nm slot filled by the coat": 1, "5 nm air left in a coated slot": 1},
+      str(msgs))
+
+# The check plot runs for every class and layout
+n_fig = 0
+g_p = R.make_grid(2.4, 1.6, 0.02)
+for name, gc, _ in slot_cases:
+    fig = R.plot_index_map(R.align_to_grid(gc, g_p, frac=1 / 3, warn=False), g_p, lam=1.55)
+    n_fig += len(fig.axes) > 0
+    plt.close(fig)
+check("plot_index_map draws all 21 slot cases", n_fig == len(slot_cases), f"{n_fig} figures")
+
+# Slot modes: the quasi-TE fundamental of an air-clad pair concentrates Ex in the slot (D_x = ε E_x
+# continuous across the inner walls: |Ex|² jumps by ~ε_LN² there); the result file reloads the class.
+st_s = M.SolverSettings(nev=4, label_modes=False, store_fields=True, warm_start=False)
+g_m = R.make_grid(4.0, 3.0, 0.02)
+xs_m, ys_m = R.grid_coords(g_m)
+for gs in (R.RibGeometrySlot(**P2, t_clad=0.0, t_gap=wb2 + 0.2),
+           R.RibGeometrySlotUndercut(**P4, t_undercut=0.05, t_gap=wb4 + 0.2)):
+    ga = R.align_to_grid(gs, g_m, frac=1 / 3, warn=False)
+    sw_s, _ = M.solve_wavelength(R.RibDielectric(ga, g_m), 1.55, st_s)
+    j = int(np.flatnonzero(sw_s.te_frac[0] >= 0.5)[0])
+    Ex2 = np.abs(np.asarray(sw_s.E[0, j])[0]) ** 2
+    i_pk, j_pk = np.unravel_index(np.argmax(Ex2), Ex2.shape)
+    x_pk, y_pk = xs_m[i_pk], ys_m[j_pk]
+    in_slot = abs(x_pk) < 0.5 * ga.w_slot_top and ga.y_slot_bottom - 0.02 <= y_pk <= ga.y_top + 0.02
+    check(f"{type(gs).__name__}: quasi-TE fundamental guided + converged, |Ex|² peaks in the slot",
+          sw_s.guided[0, j] and sw_s.converged[0, j] and in_slot,
+          f"n_eff {sw_s.neff[0, j]:.5f} (cutoff {sw_s.n_cutoff[0]:.4f}); |Ex|² max at ({x_pk:+.3f}, {y_pk:+.3f}) µm")
+    with tempfile.TemporaryDirectory() as tmp:
+        back = M.ModeSweep.load(sw_s.save(os.path.join(tmp, "s.h5")))
+        check(f"{type(gs).__name__}: HDF5 round trip keeps the geometry", back.geometry == sw_s.geometry
+              and type(back.geometry) is type(gs), back.geometry.describe()[:70])
 
 print("\nALL CHECKS PASSED" if ok_all else "\nSOME CHECKS FAILED")
 sys.exit(0 if ok_all else 1)

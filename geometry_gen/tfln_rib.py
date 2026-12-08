@@ -56,9 +56,32 @@ offset outward by t_clad with sharp corners. Air above.
                  SiO2 substrate
    SiO2 between the two outlines (t_clad thick on the top, the sidewalls and the slab).
 
+Slot pairs (RibGeometrySlot, RibGeometrySlotUndercut, RibGeometrySlotConformalClad): two copies of
+the ridge of RibGeometry / RibGeometryUndercut / RibGeometryConformalClad, centered at x = ±t_gap/2
+(t_gap = CENTER-TO-CENTER distance), sharing that class's slab, pedestal substrate or coat. The
+low-index gap between the inner sidewalls (the slot: cladding SiO2 or air) is where a slot mode's
+E field normal to those walls (Ex, TE) concentrates, since D_x = ε E_x is continuous across them.
+
+           |<---------- t_gap ---------->|
+      _____________                 _____________          ___ y_top
+     /             \   slot (SiO2  /             \
+    /      LN       \   or air)   /      LN       \
+ __/                 \___________/                 \__     ___ y_slab
+|                     LN slab                         |
+|_____________________________________________________|    ___ y0
+
+   t_gap >= w_base           separate ridges, the slot reaches the slab (or the substrate)
+   w_top < t_gap < w_base    the ridge bases overlap: a V-shaped slot closing at y_slot_bottom
+   t_gap <= w_top            the ridge tops overlap: one merged ridge (t_gap + w_top wide), no slot
+RibGeometrySlotUndercut requires separate ridges (t_gap > w_base), and its oxide etch between the
+pedestals is the inverted trapezoid the two sloped etches leave: at most a triangle (V groove), so
+t_undercut <= (t_gap - w_base)/2 · tan(sidewall). The coat of RibGeometrySlotConformalClad lines the
+slot; where the coats on the two inner walls meet, it fills the slot below that height.
+
 ``make_geometry(**params)`` picks the class from the parameters: t_undercut > 0 gives a
 RibGeometryUndercut, a missing / 0 t_undercut a RibGeometry (the sweep CSVs use this toggle);
-a true ``conformal_clad`` gives a RibGeometryConformalClad.
+a true ``conformal_clad`` gives a RibGeometryConformalClad; a t_gap > 0 gives the slot version
+of any of them.
 """
 from __future__ import annotations
 
@@ -657,6 +680,471 @@ class RibGeometryConformalClad(RibGeometry):
                    layered_slab_neff([n_o, n_sub], pol="TM", **stack))
 
 
+# --------------------------------------------------------------------------------------
+# Slot pairs: two copies of a ridge, t_gap apart center to center (module docstring sketch)
+# --------------------------------------------------------------------------------------
+_GAP_TOL = 1e-6     # µm: a slot (or coated slot) narrower than this at its top counts as closed
+
+
+def _union_edges(intervals):
+    """Sorted end points of the union of the closed intervals [(a, b), ...]."""
+    out = []
+    for a, b in sorted(intervals):
+        if out and a <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    return [x for ab in out for x in ab]
+
+
+def _clip_x(x0, y0, x1, y1, xa, xb):
+    """The segment (x0, y0)-(x1, y1) clipped to xa <= x <= xb as (xs, ys) arrays, or None."""
+    lo, hi = max(min(x0, x1), xa), min(max(x0, x1), xb)
+    if lo > hi:
+        return None
+    if x0 == x1:
+        return np.array([x0, x1]), np.array([y0, y1])
+    xs = np.clip([x0, x1], lo, hi)
+    return xs, y0 + (y1 - y0) * (xs - x0) / (x1 - x0)
+
+
+@dataclasses.dataclass(frozen=True)
+class _SlotPair:
+    """Mixin of the slot classes: two copies of the parent class's ridge centered at x = ±t_gap/2,
+    on the parent's slab / pedestal substrate / coat. It replaces what depends on where the ridges
+    are (LN shapes and mask, film outline, footprint, describe); heights, cladding rules and the
+    guidance cutoff stay the parent's, as the slab or substrate beside the pair is the parent's.
+
+    t_gap : center-to-center distance of the two ridges [µm], finite and >= 0, keyword-only and
+            required. Overlapping ridges are one LN body: ``ridge_layout`` says how they meet.
+            t_gap = 0 is the single ridge; ``make_geometry`` (and so a saved ModeSweep's
+            ``geometry``) rebuilds such a pair as the single-ridge class, as t_undercut = 0 does.
+
+    Shapes: separate ridges are two trapezoids. Overlapping ones are their common outline (a
+    trapezoid t_gap + w_base wide at the base) with the V notch between the inner walls cut out
+    by a shape listed before it (first-shape-wins) holding the slot's material. That keeps the
+    smoothed ε x-mirror symmetric (an LN / LN seam at x = 0 is not, on an odd-Nx grid; on an
+    even-Nx grid RibDielectric zeroes ε_xy on the x = 0 column, where a V tip's Kottke normal
+    would pick one wall) and adds no seam inside the LN; the notch's seam with the cladding
+    around it ends at the ridges' two inner top corners. As for any convex split, a pixel can
+    switch between Kottke and corner-average smoothing as t_gap moves a corner across it, so
+    n_eff(t_gap) has small steps: take t_gap derivatives over steps larger than a pixel.
+    """
+    t_gap: float = dataclasses.field(kw_only=True)
+    is_slot = True                       # (no annotation: not a field) the tag RibDielectric / plot_index_map read
+
+    def __post_init__(self):
+        super().__post_init__()
+        if not (math.isfinite(self.t_gap) and self.t_gap >= 0):
+            raise ValueError(f"t_gap (center-to-center distance of the two ridges) must be finite and >= 0, "
+                             f"got {self.t_gap}")
+
+    # ---- derived positions ----------------------------------------------------------
+    @property
+    def x_ridges(self):
+        """x of the two ridge centers [µm]."""
+        return (-0.5 * self.t_gap, 0.5 * self.t_gap)
+
+    @property
+    def _cot(self):
+        """cot(sidewall): horizontal run of a sidewall per µm of height (0 for vertical walls)."""
+        return 0.0 if self.sidewall_deg >= 90 else 1.0 / math.tan(math.radians(self.sidewall_deg))
+
+    @property
+    def ridge_layout(self):
+        """'split' (t_gap > w_base: separate ridges; at t_gap = w_base the bases touch and the
+        notch below is used), 'notch' (bases overlap: a V-shaped slot), 'merged' (tops overlap or
+        touch: one ridge, no slot), or 'film' (etch_depth = 0: no ridges at all)."""
+        if self.etch_depth == 0:
+            return "film"
+        if self.t_gap <= self.w_top + _GAP_TOL:
+            return "merged"
+        return "split" if self.t_gap > self.w_base else "notch"
+
+    @property
+    def w_slot_top(self):
+        """Edge-to-edge gap between the ridge tops [µm] (<= 0: the tops overlap)."""
+        return self.t_gap - self.w_top
+
+    @property
+    def w_slot_base(self):
+        """Edge-to-edge gap between the ridge bases [µm] (< 0: the bases overlap)."""
+        return self.t_gap - self.w_base
+
+    @property
+    def y_slot_bottom(self):
+        """Lowest point of the open slot between the LN ridges [µm]: y_slab for separate ridges
+        (the slab top, or the substrate when fully etched), the height where the inner sidewalls
+        cross for overlapping bases, y_top when the tops overlap (no slot)."""
+        lay = self.ridge_layout
+        if lay in ("split", "film"):
+            return self.y_slab
+        if lay == "merged":
+            return self.y_top
+        return self.y_slab + 0.5 * (self.w_base - self.t_gap) * math.tan(math.radians(self.sidewall_deg))
+
+    @property
+    def slot_opening(self):
+        """Width of the open slot at its widest (the top) [µm]; 0 when there is none."""
+        return max(0.0, self.w_slot_top) if self.ridge_layout in ("split", "notch") else 0.0
+
+    @property
+    def w_footprint(self):
+        return self.t_gap + super().w_footprint
+
+    # ---- LN shapes / mask / outline -------------------------------------------------
+    def _ridge_shapes(self, notch_mind, notch_cap=None):
+        """([shapes], [minds]) of the two LN ridges, to be listed first. ``notch_mind`` is the
+        material of the V notch between overlapping ridges (the cladding there): a triangle up
+        to y_top, or with ``notch_cap = (a, y)`` a pentagon that goes on from the ridges' inner
+        top corners to (±a, y), above them."""
+        th = math.radians(self.sidewall_deg)
+        lay, g = self.ridge_layout, self.t_gap
+        if lay == "film":
+            return [], []
+        if lay == "split":
+            return ([Shp.Trapezoid([c, self.y_slab], self.w_base, self.etch_depth, th) for c in self.x_ridges],
+                    [I_LN, I_LN])
+        hull = Shp.Trapezoid([0.0, self.y_slab], g + self.w_base, self.etch_depth, th)
+        if lay == "merged":
+            return [hull], [I_LN]
+        a, yt = 0.5 * self.w_slot_top, self.y_top                # the ridges' inner top corners (±a, y_top)
+        x, y = [0.0, a, -a], [self.y_slot_bottom, yt, yt]
+        if notch_cap is not None:
+            ac, yc = notch_cap
+            x, y = [0.0, a, ac, -ac, -a], [self.y_slot_bottom, yt, yc, yc, yt]
+        return [Shp.Polygon.make(np.array([x, y])), hull], [notch_mind, I_LN]
+
+    def _planar_shapes(self, far):
+        """(shapes, minds) of the pair with a PLANAR cladding (RibGeometry's rules): ridges, slab,
+        then one SiO2 box (substrate + cladding) unless fully clad; air or SiO2 background."""
+        if self.etch_depth == 0:
+            return RibGeometry.shapes(self, far)
+        clad = self.fully_clad or self.t_clad > 0
+        shapes, minds = self._ridge_shapes(I_SIO2 if clad else I_AIR)
+        if self.t_slab > 0:
+            shapes.append(Shp.Cuboid.make([0.0, self.y0 + 0.5 * self.t_slab], [far, self.t_slab]))
+            minds.append(I_LN)
+        if self.fully_clad:
+            minds.append(I_SIO2)
+        else:
+            y_lo, y_hi = self.y0 - 0.5 * far, self.y_clad_top
+            shapes.append(Shp.Cuboid.make([0.0, 0.5 * (y_lo + y_hi)], [far, y_hi - y_lo]))
+            minds += [I_SIO2, I_AIR]
+        return tuple(shapes), tuple(minds)
+
+    def ln_mask(self, X, Y):
+        """Boolean mask of points inside the LN (either ridge or the slab), half-open in y as
+        RibGeometry.ln_mask."""
+        if self.etch_depth == 0:
+            return super().ln_mask(X, Y)
+        X, Y = np.asarray(X), np.asarray(Y)
+        in_slab = (self.t_slab > 0) & (Y >= self.y0) & (Y < self.y_slab)
+        frac = np.clip((Y - self.y_slab) / self.etch_depth, 0.0, 1.0)
+        half_w = 0.5 * (self.w_base + (self.w_top - self.w_base) * frac)
+        rows = (Y >= self.y_slab) & (Y < self.y_top)
+        g = self.t_gap
+        return in_slab | (rows & ((np.abs(X + 0.5 * g) <= half_w) | (np.abs(X - 0.5 * g) <= half_w)))
+
+    def _film_outline(self, xa, xb, substrate_line=True):
+        """The LN part of ``outline``: the ridge pair (closed when fully etched), the slab top
+        beside and between the ridges and (``substrate_line``) the LN / substrate plane."""
+        lay = self.ridge_layout
+        if lay == "film":
+            return super()._film_outline(xa, xb, substrate_line)
+        g, hb, ht = self.t_gap, 0.5 * self.w_base, 0.5 * self.w_top
+        yb, yt = self.y_slab, self.y_top
+        if lay == "merged":
+            polys = [([-0.5 * g - hb, -0.5 * g - ht, 0.5 * g + ht, 0.5 * g + hb], [yb, yt, yt, yb])]
+        elif lay == "notch":
+            polys = [([-0.5 * g - hb, -0.5 * g - ht, -0.5 * g + ht, 0.0, 0.5 * g - ht, 0.5 * g + ht, 0.5 * g + hb],
+                      [yb, yt, yt, self.y_slot_bottom, yt, yt, yb])]
+        else:
+            polys = [([c - hb, c - ht, c + ht, c + hb], [yb, yt, yt, yb]) for c in self.x_ridges]
+        lines = []
+        for x, y in polys:
+            if self.t_slab == 0:
+                x, y = x + x[:1], y + y[:1]
+            lines.append((np.array(x), np.array(y)))
+        if self.t_slab > 0:              # slab top beside (and between) the ridges
+            lines.append((np.array([xa, -0.5 * g - hb]), np.array([yb, yb])))
+            lines.append((np.array([0.5 * g + hb, xb]), np.array([yb, yb])))
+            if lay == "split":
+                lines.append((np.array([-0.5 * g + hb, 0.5 * g - hb]), np.array([yb, yb])))
+        if substrate_line:
+            lines.append((np.array([xa, xb]), np.array([self.y0] * 2)))
+        return lines
+
+    def _ln_edges(self, y):
+        """x of the LN ridge boundaries crossed by the horizontal line at height ``y``."""
+        if self.etch_depth == 0 or not self.y_slab <= y <= self.y_top:
+            return []
+        h = 0.5 * self.w_base - (y - self.y_slab) * self._cot
+        return _union_edges([(c - h, c + h) for c in self.x_ridges])
+
+    def cut_edges(self, y):
+        """x of the material boundaries (non-horizontal) crossed by the line at height ``y``
+        (plot_index_map's line cut)."""
+        return self._ln_edges(y)
+
+    def _slot_y_marks(self):
+        """Heights worth marking on a vertical cut through the slot center (x = 0)."""
+        return [self.y_slot_bottom] if self.ridge_layout == "notch" else []
+
+    def _slot_text(self):
+        g, lay = self.t_gap, self.ridge_layout
+        if lay == "film":
+            return f"unetched film: no ridges (t_gap = {g:.3f} µm has no effect)"
+        txt = f"two ridges at x = ±{0.5 * g:.3f} µm (t_gap = {g:.3f} µm center to center)"
+        if lay == "split":
+            return txt + (f", slot {self.w_slot_top:.3f} µm wide between the ridge tops and "
+                          f"{self.w_slot_base:.3f} µm between their bases")
+        if lay == "notch":
+            return txt + (f", bases overlapping: V-shaped slot {self.w_slot_top:.3f} µm wide at the top, "
+                          f"closing at y = {self.y_slot_bottom:+.3f} µm ({self.y_top - self.y_slot_bottom:.3f} µm deep)")
+        return txt + f", tops overlapping: one merged ridge {g + self.w_top:.3f} µm wide at the top (no slot)"
+
+    def describe(self):
+        return f"SLOT pair: {self._slot_text()}. Each ridge: {super().describe()}"
+
+
+@dataclasses.dataclass(frozen=True)
+class RibGeometrySlot(_SlotPair, RibGeometry):
+    """Two X-cut TFLN rib ridges t_gap apart (center to center) on one film, with RibGeometry's
+    slab and PLANAR cladding (module docstring sketch).
+
+    Parameters: those of RibGeometry (w_top, sidewall_deg, etch_depth are each ridge's; slab
+    t_slab = t_ln - etch_depth, 0 allowed), plus the required keyword t_gap [µm]. t_clad = 0 is
+    air above and in the slot, finite t_clad fills the slot with SiO2 up to t_clad above the
+    ridge tops, inf is SiO2 everywhere above. Overlapping ridges are allowed (``ridge_layout``):
+    t_gap = 0 is exactly the RibGeometry ridge. ``cutoff_index`` is RibGeometry's (the slab
+    beside the pair).
+    """
+
+    def shapes(self, far=200.0):
+        """(shapes, minds) as in RibGeometry.shapes, with the ridge pair (``_ridge_shapes``)."""
+        return self._planar_shapes(far)
+
+
+@dataclasses.dataclass(frozen=True)
+class RibGeometrySlotUndercut(_SlotPair, RibGeometryUndercut):
+    """Two fully etched X-cut TFLN ridges t_gap apart (center to center), each on its own SiO2
+    pedestal as in RibGeometryUndercut, no cladding (module docstring sketch).
+
+    Parameters: those of RibGeometryUndercut (etch_depth = t_ln, t_clad = 0), plus the required
+    keyword t_gap [µm], with two more constraints:
+      t_gap > w_base       the LN ridges must not intersect (or touch);
+      t_undercut <= (t_gap - w_base)/2 · tan(sidewall) = ``t_undercut_max``: the sloped etch
+                           between the ridges is an inverted trapezoid that can at most close into
+                           a triangle (V groove) without digging under either ridge (no limit for
+                           90° walls). The two pedestals then touch at its tip.
+    ``cutoff_index`` is n_SiO2, as for RibGeometryUndercut.
+    """
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.ridge_layout != "split":                # (t_gap > w_base, and > w_top + _GAP_TOL for 90° walls)
+            raise ValueError(f"RibGeometrySlotUndercut needs two separate ridges: t_gap = {self.t_gap} µm "
+                             f"(center to center) must exceed the ridge base width w_base = {self.w_base:.6g} µm "
+                             f"(by more than {_GAP_TOL:g} µm for vertical walls), or the ridges intersect "
+                             "(RibGeometrySlot allows that)")
+        lim = self.t_undercut_max
+        if self.t_undercut > lim + 1e-9 * max(1.0, lim):
+            raise ValueError(f"t_undercut = {self.t_undercut} µm would dig under the ridges: between them the "
+                             f"oxide etch closes into a V groove at t_undercut_max = (t_gap - w_base)/2 · "
+                             f"tan(sidewall) = {lim:.6g} µm")
+
+    @property
+    def t_undercut_max(self):
+        """Deepest oxide etch that leaves the groove between the pedestals a (possibly closed)
+        inverted trapezoid: (t_gap - w_base)/2 · tan(sidewall) [µm] (inf for vertical walls)."""
+        if self.sidewall_deg >= 90:
+            return math.inf
+        return 0.5 * (self.t_gap - self.w_base) * math.tan(math.radians(self.sidewall_deg))
+
+    @property
+    def w_groove_bottom(self):
+        """Width of the groove floor between the two pedestals at y_sub [µm] (0: a V groove)."""
+        return max(0.0, self.t_gap - self.w_pedestal)
+
+    def shapes(self, far=200.0):
+        """(shapes, minds): the two LN ridges, the two SiO2 pedestals, the substrate box and the
+        air background, as RibGeometryUndercut.shapes with each ridge and pedestal doubled. The
+        pedestals never overlap (t_undercut <= t_undercut_max)."""
+        th = math.radians(self.sidewall_deg)
+        shapes = [Shp.Trapezoid([c, self.y0], self.w_base, self.t_ln, th) for c in self.x_ridges]
+        minds = [I_LN, I_LN]
+        if self.t_undercut > 0:
+            shapes += [Shp.Trapezoid([c, self.y_sub], self.w_pedestal, self.t_undercut, th) for c in self.x_ridges]
+            minds += [I_SIO2, I_SIO2]
+        y_lo = self.y_sub - 0.5 * far
+        shapes.append(Shp.Cuboid.make([0.0, 0.5 * (y_lo + self.y_sub)], [far, self.y_sub - y_lo]))
+        minds += [I_SIO2, I_AIR]
+        return tuple(shapes), tuple(minds)
+
+    def outline(self, x_extent):
+        """Polylines [(x, y), ...] of the material boundaries inside ``x_extent``."""
+        xa, xb = x_extent
+        hb, ht, hp, g = 0.5 * self.w_base, 0.5 * self.w_top, 0.5 * self.w_pedestal, self.t_gap
+        y0, yt, ys = self.y0, self.y_top, self.y_sub
+        lines = [(np.array([c - hb, c - ht, c + ht, c + hb, c - hb]), np.array([y0, yt, yt, y0, y0]))
+                 for c in self.x_ridges]                 # LN ridges, closed (base = LN / SiO2)
+        if self.t_undercut > 0:                          # pedestal walls, clipped to the window
+            for c in self.x_ridges:
+                for s in (-1.0, 1.0):
+                    seg = _clip_x(c + s * hb, y0, c + s * hp, ys, xa, xb)
+                    if seg is not None:
+                        lines.append(seg)
+        for a, b in ((xa, -0.5 * g - hp), (-0.5 * g + hp, 0.5 * g - hp), (0.5 * g + hp, xb)):
+            if a < b:                                    # substrate top / air: beside and between
+                lines.append((np.array([a, b]), np.array([ys, ys])))
+        return lines
+
+    def cut_edges(self, y):
+        if self.t_undercut > 0 and self.y_sub <= y < self.y0:
+            hp = 0.5 * self.w_base + (self.y0 - y) * self._cot
+            return _union_edges([(c - hp, c + hp) for c in self.x_ridges])
+        return self._ln_edges(y)
+
+    def _slot_text(self):
+        txt = super()._slot_text()
+        if self.t_undercut > 0:
+            shape = (f"a trench {self.w_slot_base:.3f} µm wide under the LN, {self.w_groove_bottom:.3f} µm at its floor"
+                     if self.w_groove_bottom > _GAP_TOL else "a V groove (closed at its tip)")
+            txt += (f"; between the pedestals the oxide etch is {shape} (t_undercut_max = "
+                    f"{self.t_undercut_max:.3f} µm)")
+        return txt
+
+
+@dataclasses.dataclass(frozen=True)
+class RibGeometrySlotConformalClad(_SlotPair, RibGeometryConformalClad):
+    """Two X-cut TFLN rib ridges t_gap apart (center to center) with RibGeometryConformalClad's
+    CONFORMAL SiO2 coat, air above (module docstring sketch).
+
+    The coat (t_clad thick, perpendicular to every LN face) also lines the slot: its outer surface
+    is the union of the two ridges' mitered outer trapezoids on the flat coat beside them. Where
+    the coats on the two inner walls meet, the coat fills the slot below; the air left in the slot
+    is an inverted trapezoid down to the coat on the slab (t_gap > w_clad_base), a triangle
+    (w_clad_top < t_gap <= w_clad_base), or nothing (t_gap <= w_clad_top). Overlapping LN ridges
+    are allowed, as in RibGeometrySlot.
+
+    Parameters: those of RibGeometryConformalClad, plus the required keyword t_gap [µm]. Without a
+    shell (t_clad = 0 or inf, or an unetched film) it is the RibGeometrySlot structure with that
+    t_clad. ``cutoff_index`` is RibGeometryConformalClad's (the coated slab beside the pair).
+
+    Shapes: the air in the slot is one more convex air piece, listed first. With overlapping LN
+    ridges and air in the slot, the SiO2 notch that cuts the V out of their common outline goes on
+    from the LN's inner top corners up the coat's miter lines to its inner top corners, so its
+    SiO2 / SiO2 seams end at corners (multi pixels there anyway), not on a coat / air surface.
+    (While the air slit at the coat top is narrower than a pixel, those corners share pixels
+    with the flat coat top, which then gets a few corner-averaged pixels.)
+    """
+
+    @property
+    def w_slot_coat_top(self):
+        """Air gap between the two coats at their top, y_clad_top [µm] (<= 0: the coat closes the slot)."""
+        return self.t_gap - self.w_clad_top
+
+    @property
+    def slot_air_opening(self):
+        """Width of the air left in the coated slot at its widest (the coat top) [µm]; 0 when the
+        coat fills the slot (``slot_opening`` is the slot between the LN walls, coat included)."""
+        return max(0.0, self.w_slot_coat_top) if self._slot_air() is not None else 0.0
+
+    def _slot_air(self):
+        """(2, K) vertices of the air left in the coated slot, or None (no shell / coat fills it)."""
+        g = self.t_gap
+        if not self.has_shell or g - self.w_clad_top <= _GAP_TOL:
+            return None
+        yc, yt = self.y_clad_slab, self.y_clad_top
+        a_top = 0.5 * (g - self.w_clad_top)
+        if g - self.w_clad_base > _GAP_TOL:              # inverted trapezoid down to the coat on the slab
+            a_bot = 0.5 * (g - self.w_clad_base)
+            return np.array([[-a_bot, a_bot, a_top, -a_top], [yc, yc, yt, yt]])
+        y_tip = yc + max(0.0, 0.5 * (self.w_clad_base - g)) * math.tan(math.radians(self.sidewall_deg))
+        return np.array([[0.0, a_top, -a_top], [y_tip, yt, yt]])
+
+    @property
+    def y_slot_air_bottom(self):
+        """Lowest point of the air in the coated slot [µm] (None if the coat fills the slot)."""
+        air = self._slot_air()
+        return None if air is None else float(air[1].min())
+
+    def shapes(self, far=200.0):
+        """(shapes, minds) for ``smoothing_plan``: the air in the slot, the LN ridges (and the SiO2
+        notch between overlapping ones), the LN slab, then the air beside and above the coat as in
+        RibGeometryConformalClad.shapes (now beside the pair); the background is SiO2."""
+        if not self.has_shell:
+            return self._planar_shapes(far)
+        g = self.t_gap
+        hcb, hct = 0.5 * (g + self.w_clad_base), 0.5 * (g + self.w_clad_top)
+        yc, yt = self.y_clad_slab, self.y_clad_top
+        xf, y_hi = max(0.5 * far, hcb + 1.0), yt + 0.5 * far
+        air = self._slot_air()
+        shapes, minds = [], []
+        if air is not None:
+            shapes.append(Shp.Polygon.make(air))
+            minds.append(I_AIR)
+        # with air in the slot, the SiO2 notch runs on up the coat's miter lines to its inner top
+        # corners (±a, y_clad_top): its SiO2 / SiO2 seams then end at corners on both sides
+        cap = (0.5 * self.w_slot_coat_top, yt) if air is not None else None
+        ln, ln_minds = self._ridge_shapes(I_SIO2, cap)
+        shapes += ln
+        minds += ln_minds
+        if self.t_slab > 0:
+            shapes.append(Shp.Cuboid.make([0.0, self.y0 + 0.5 * self.t_slab], [far, self.t_slab]))
+            minds.append(I_LN)
+        for s in (-1.0, 1.0):            # air beside the coat's outer sloped walls, y_clad_slab .. y_clad_top
+            shapes.append(Shp.Polygon.make(np.array([[s * hcb, s * xf, s * xf, s * hct], [yc, yc, yt, yt]])))
+        shapes.append(Shp.Cuboid.make([0.0, 0.5 * (yt + y_hi)], [far, y_hi - yt]))   # air above the coat
+        minds += [I_AIR, I_AIR, I_AIR, I_SIO2]           # the background = SiO2 (substrate + coat)
+        return tuple(shapes), tuple(minds)
+
+    def outline(self, x_extent):
+        """Polylines [(x, y), ...] of the material boundaries inside ``x_extent``: the LN pair and
+        the coat / air surface, which dips into the slot where air is left there."""
+        if not self.has_shell:
+            return super().outline(x_extent)
+        xa, xb = x_extent
+        g = self.t_gap
+        hcb, hct = 0.5 * (g + self.w_clad_base), 0.5 * (g + self.w_clad_top)
+        yc, yt = self.y_clad_slab, self.y_clad_top
+        x, y = [-hcb, -hct], [yc, yt]
+        air = self._slot_air()
+        if air is not None:              # down the coat's inner walls and back up (air[:, -1] is the top-left)
+            x += [air[0, -1]] + [v for v in air[0, :-2]] + [air[0, -2]]
+            y += [yt] + [v for v in air[1, :-2]] + [yt]
+        x, y = x + [hct, hcb], y + [yt, yc]
+        if xa < -hcb:
+            x, y = [xa] + x, [yc] + y
+        if hcb < xb:
+            x, y = x + [xb], y + [yc]
+        return self._film_outline(xa, xb, substrate_line=self.t_slab > 0) + [(np.array(x), np.array(y))]
+
+    def cut_edges(self, y):
+        e = self._ln_edges(y)
+        if self.has_shell and self.y_clad_slab <= y <= self.y_clad_top:
+            h = self.shell_half_width(y)
+            e = sorted(e + _union_edges([(c - h, c + h) for c in self.x_ridges]))
+        return e
+
+    def _slot_y_marks(self):
+        air = self.y_slot_air_bottom
+        return super()._slot_y_marks() + ([air] if air is not None else [])
+
+    def _slot_text(self):
+        txt = super()._slot_text()
+        if self.has_shell and self.ridge_layout in ("split", "notch"):
+            air = self.y_slot_air_bottom
+            txt += ("; the coat fills the slot" if air is None else
+                    f"; air in the coated slot {self.w_slot_coat_top:.3f} µm wide at the coat top, down to y = {air:+.3f} µm")
+        return txt
+
+
+_SLOT_OF = {RibGeometry: RibGeometrySlot, RibGeometryUndercut: RibGeometrySlotUndercut,
+            RibGeometryConformalClad: RibGeometrySlotConformalClad}
+
+
 def _flag_set(v):
     """True for a set toggle value. Unset: None, NaN / pd.NA (an empty pandas cell), 0 / False,
     and the strings '', '0', 'false', 'no', 'none', 'nan' (any case). Other strings must read
@@ -680,33 +1168,51 @@ def _flag_set(v):
 
 
 def make_geometry(**params):
-    """RibGeometry, RibGeometryUndercut or RibGeometryConformalClad from keyword parameters: a
-    CSV row, a ``--geom`` JSON dict, or a result file's stored ``geometry`` (``as_dict()``).
+    """RibGeometry, RibGeometryUndercut, RibGeometryConformalClad or the slot version of one of
+    them from keyword parameters: a CSV row, a ``--geom`` JSON dict, or a result file's stored
+    ``geometry`` (``as_dict()``).
 
     Toggles: ``conformal_clad`` set (true / nonzero) -> RibGeometryConformalClad, with its
     defaults for missing parameters; a t_undercut alongside it must then be unset (0 / None /
     NaN), as an undercut rib has no cladding. Otherwise ``t_undercut``: missing / None / NaN /
     0 -> RibGeometry; anything else -> RibGeometryUndercut, which raises unless t_clad = 0 and
-    etch_depth = t_ln (and t_undercut > 0).
+    etch_depth = t_ln (and t_undercut > 0). Independently, ``t_gap`` (center-to-center distance
+    of a ridge pair): missing / None / NaN / 0 -> that single-ridge class; > 0 -> its slot
+    version (RibGeometrySlot, RibGeometrySlotUndercut, RibGeometrySlotConformalClad).
 
     Defaults: without a t_undercut key, missing parameters take RibGeometry's defaults (as
     before). With one (even 0), a missing etch_depth / t_clad takes the undercut rib's (full
     etch, air), so changing t_undercut between > 0 and 0 changes only the oxide etch."""
+    gap = params.pop("t_gap", None)
+    slot = _flag_set(gap)
+    if slot:
+        try:
+            gap = float(bytes(gap).decode() if isinstance(gap, (bytes, bytearray)) else gap)
+        except (TypeError, ValueError):
+            raise ValueError(f"t_gap = {gap!r} is not a number") from None
+    cls, params = _single_ridge_class(params)
+    return _SLOT_OF[cls](t_gap=gap, **params) if slot else cls(**params)
+
+
+def _single_ridge_class(params):
+    """(class, constructor parameters) of the single-ridge geometry ``make_geometry`` builds:
+    its conformal_clad / t_undercut toggles (``params`` without t_gap; modified in place)."""
     if _flag_set(params.pop("conformal_clad", None)):
         t_uc = params.pop("t_undercut", None)
         if _flag_set(t_uc):
             raise ValueError(f"conformal_clad and t_undercut = {t_uc} exclude each other: an undercut rib "
                              "has no cladding")
-        return RibGeometryConformalClad(**params)
+        return RibGeometryConformalClad, params
     if "t_undercut" not in params:
-        return RibGeometry(**params)
+        return RibGeometry, params
     t_uc = params.pop("t_undercut")
     if params.get("etch_depth") is None:
         params["etch_depth"] = params.get("t_ln", RibGeometry.t_ln)
     params.setdefault("t_clad", 0.0)
     if t_uc is None or t_uc != t_uc or t_uc == 0:        # (t_uc != t_uc: NaN, e.g. an empty pandas cell)
-        return RibGeometry(**params)
-    return RibGeometryUndercut(t_undercut=float(t_uc), **params)
+        return RibGeometry, params
+    params["t_undercut"] = float(t_uc)
+    return RibGeometryUndercut, params
 
 
 # --------------------------------------------------------------------------------------
@@ -792,9 +1298,27 @@ class RibDielectric:
         if geom.y_sub < geom.y0:                        # undercut rib: is its pedestal inside the window?
             xs, ys = grid_coords(grid)
             if 0.5 * geom.w_footprint >= min(-xs[0], xs[-1]) or geom.y_sub <= ys[0]:
-                warnings.warn(f"the window ({grid.Lx:g} x {grid.Ly:g} µm) cuts off the SiO2 pedestal "
-                              f"({geom.w_pedestal:.3f} µm wide at y = {geom.y_sub:+.3f} µm): with periodic "
+                peds = "pedestals (together" if getattr(geom, "is_slot", False) else "pedestal ("
+                warnings.warn(f"the window ({grid.Lx:g} x {grid.Ly:g} µm) cuts off the SiO2 {peds}"
+                              f"{geom.w_footprint:.3f} µm wide at y = {geom.y_sub:+.3f} µm): with periodic "
                               "boundaries the solver then sees a different structure. Enlarge the window.")
+        # Slot pair on an even-Nx grid: the pixel column on x = 0 is its own mirror image. Where a
+        # V tip (notch, or the air left in a coated slot) sits in it, Kottke takes the tip's normal
+        # from one wall (mpbx breaks the tie between the two), leaving ε_xy != 0 there; the mirror
+        # symmetry requires ε_xy = ε_xz = 0 on x = 0, so ``at`` sets them to 0 on that column (the
+        # average of the two walls' tensors). Odd-Nx grids (parity solves) have no such column.
+        xs, _ = grid_coords(grid)
+        i0 = grid.Nx // 2
+        self._mirror_col = (i0 if getattr(geom, "is_slot", False) and grid.Nx % 2 == 0
+                            and abs(xs[i0]) <= 1e-9 * grid.Lx else None)
+        if getattr(geom, "is_slot", False):             # slot pair: is the slot itself resolved?
+            dx = grid.Lx / grid.Nx
+            for what, w in (("the slot between the ridges", geom.slot_opening),
+                            ("the air left in the coated slot", getattr(geom, "slot_air_opening", 0.0))):
+                if 0 < w < dx:
+                    warnings.warn(f"{what} is {w:.4f} µm wide at its widest, narrower than the horizontal pitch "
+                                  f"dx = {dx:.4f} µm: it holds at most one column of pixel corners, so the "
+                                  "smoothing barely sees it (mpbx GOTCHAS #26). Refine the grid.")
         if getattr(geom, "has_shell", False):           # conformal coat: resolved on the sloped walls?
             th = math.radians(geom.sidewall_deg)
             dx = grid.Lx / grid.Nx
@@ -818,6 +1342,10 @@ class RibDielectric:
         om = 1.0 / lam
         mv = np.asarray(mat_vals(MATS, om))
         sm = apply_plan(self.plan, mv)                       # (3,3,3,Nx,Ny): [.., 0]=ε, 1=∂ε/∂ω, 2=∂²ε/∂ω²
+        if self._mirror_col is not None:                     # slot pair, even Nx: see __init__
+            sm = np.array(sm)
+            for a, b in ((0, 1), (1, 0), (0, 2), (2, 0)):
+                sm[a, b, :, self._mirror_col, :] = 0.0
         eps = sm[:, :, 0]
         einv = np.asarray(sliceinv_3x3(eps))
         eps, deps, d2eps = (np.asarray(sm[:, :, j]) for j in range(3))
@@ -851,10 +1379,12 @@ def plot_index_map(geom: RibGeometry, grid, lam=1.55, diel: RibDielectric | None
     (b) n_yy = sqrt(ε_yy), the index seen by TM (crystal X), zoomed on the core region
     (c) zoom on the right sidewall, pixel by pixel: shows the sub-pixel (Kottke) smoothing
         (undercut rib: on the corner where the LN, the SiO2 pedestal and air meet;
-        conformal cladding: the sidewall with the coat and its corners)
+        conformal cladding: the sidewall with the coat and its corners; slot pair: the slot
+        between the two ridges, with their inner walls, coat or pedestals)
     (d) line cuts through the ridge: horizontal at mid-ridge height and vertical at x = 0
         (undercut rib: also horizontal at mid-pedestal height; conformal cladding: the
-        horizontal cut is half way between the coat's surface beside the ridge and the ridge top)
+        horizontal cut is half way between the coat's surface beside the ridge and the ridge top;
+        slot pair: x = 0 is the middle of the slot)
     """
 
     diel = diel or RibDielectric(geom, grid)
@@ -872,6 +1402,8 @@ def plot_index_map(geom: RibGeometry, grid, lam=1.55, diel: RibDielectric | None
     # (b) core region: TM index map with the outline
     undercut = geom.y_sub < geom.y0                     # RibGeometryUndercut with t_undercut > 0
     shell = getattr(geom, "has_shell", False)           # RibGeometryConformalClad with a SiO2 coat
+    slot = getattr(geom, "is_slot", False)              # a slot pair (RibGeometrySlot*)
+    open_slot = slot and geom.ridge_layout in ("split", "notch")
     half_x = 0.5 * geom.w_footprint + 0.6
     y_core_top = geom.y_clad_top if shell else geom.y_top
     core = ((max(-half_x, xe[0]), min(half_x, xe[-1])), (max(geom.y_sub - 0.5, ye[0]), min(y_core_top + 0.5, ye[-1])))
@@ -889,22 +1421,30 @@ def plot_index_map(geom: RibGeometry, grid, lam=1.55, diel: RibDielectric | None
     # (c) zoom on the right sidewall, pixel edges visible
     ax = fig.add_subplot(gs[1, 0])
     if zoom is None:
-        if undercut:                                    # LN / SiO2 pedestal / air corner
-            xc, yc = 0.5 * geom.w_base, geom.y0
-        elif shell:                                     # LN sidewall + the coat around it, both corners
-            xc, yc = 0.25 * (geom.w_top + geom.w_clad_base), 0.5 * (geom.y_slab + geom.y_clad_top)
-        else:
-            xc = 0.25 * (geom.w_top + geom.w_base) if geom.etch_depth > 0 else 0.0
-            yc = 0.5 * (geom.y0 + geom.y_top)
         half = max(0.6 * geom.t_ln, 8 * grid.Lx / grid.Nx)
-        if shell:
-            half = max(half, 0.5 * (geom.y_clad_top - geom.y_slab) + 0.06)
+        if open_slot:                                   # the slot: both inner walls (and coat / pedestals)
+            y_lo_z = geom.y_sub if undercut else geom.y_slab
+            y_hi_z = geom.y_clad_top if shell else geom.y_top
+            xc, yc = 0.0, 0.5 * (y_lo_z + y_hi_z)
+            half = max(half, 0.5 * (y_hi_z - y_lo_z) + 0.06, 0.5 * geom.w_slot_top + 0.1)
+        else:
+            x_off = 0.5 * geom.t_gap if slot else 0.0   # (merged pair: the right wall of the merged ridge)
+            if undercut:                                # LN / SiO2 pedestal / air corner
+                xc, yc = 0.5 * geom.w_base, geom.y0
+            elif shell:                                 # LN sidewall + the coat around it, both corners
+                xc, yc = 0.25 * (geom.w_top + geom.w_clad_base), 0.5 * (geom.y_slab + geom.y_clad_top)
+            else:
+                xc = 0.25 * (geom.w_top + geom.w_base) if geom.etch_depth > 0 else 0.0
+                yc = 0.5 * (geom.y0 + geom.y_top)
+            xc += x_off
+            if shell:
+                half = max(half, 0.5 * (geom.y_clad_top - geom.y_slab) + 0.06)
         zoom = ((xc - half, xc + half), (yc - half, yc + half))
     im = ax.pcolormesh(xe, ye, n_xx.T, cmap="Greys", vmin=vmin, vmax=vmax, shading="flat",
                        edgecolors="#c3c2b7", linewidth=0.2)
     draw_outline(ax, geom, grid, lw=1.5)
     ax.set(xlim=zoom[0], ylim=zoom[1], aspect="equal", xlabel="x [µm]", ylabel="y [µm]",
-           title=f"(c) sidewall zoom, $n_{{xx}}$ per pixel (dx = {1e3 * grid.Lx / grid.Nx:.1f}, "
+           title=f"(c) {'slot' if open_slot else 'sidewall'} zoom, $n_{{xx}}$ per pixel (dx = {1e3 * grid.Lx / grid.Nx:.1f}, "
                  f"dy = {1e3 * grid.Ly / grid.Ny:.1f} nm)")
     fig.colorbar(im, ax=ax, shrink=0.85, label="index")
 
@@ -919,16 +1459,20 @@ def plot_index_map(geom: RibGeometry, grid, lam=1.55, diel: RibDielectric | None
     h_bounds = [-0.5 * geom.w_top, 0.5 * geom.w_top, -0.5 * geom.w_base, 0.5 * geom.w_base] if geom.etch_depth > 0 else []
     if shell and ys[jy] >= geom.y_clad_slab:            # the conformal coat's outer surface
         h_bounds += [-geom.shell_half_width(ys[jy]), geom.shell_half_width(ys[jy])]
+    if slot:                                            # the pair's walls (and coat) at the cut's height
+        h_bounds = geom.cut_edges(ys[jy])
     cuts = [(ax_h, xs, n_xx[:, jy], n_yy[:, jy], f"x [µm]  (cut at y = {ys[jy]:+.3f} µm)", h_bounds),
-            (ax_v, ys, n_xx[ix, :], n_yy[ix, :], f"y [µm]  (cut at x = {xs[ix]:+.3f} µm)",
+            (ax_v, ys, n_xx[ix, :], n_yy[ix, :],
+             f"y [µm]  (cut at x = {xs[ix]:+.3f} µm{', through the slot' if open_slot else ''})",
              [geom.y0, geom.y_slab, geom.y_top] +
              ([geom.y_clad_top] if not geom.fully_clad and geom.t_clad > 0 else []) +
-             ([geom.y_sub] if undercut else []))]
+             ([geom.y_sub] if undercut else []) + (geom._slot_y_marks() if slot else []))]
     if undercut:                                        # through the pedestal, half way down
         jp = int(np.argmin(np.abs(ys - 0.5 * (geom.y0 + geom.y_sub))))
         hw = 0.5 * (geom.w_base + (geom.w_pedestal - geom.w_base) * (geom.y0 - ys[jp]) / geom.t_undercut)
         cuts.insert(1, (fig.add_subplot(sub[1]), xs, n_xx[:, jp], n_yy[:, jp],
-                        f"x [µm]  (cut through the pedestal at y = {ys[jp]:+.3f} µm)", [-hw, hw]))
+                        f"x [µm]  (cut through the pedestal at y = {ys[jp]:+.3f} µm)",
+                        geom.cut_edges(ys[jp]) if slot else [-hw, hw]))
     for a, coord, cut_xx, cut_yy, lab, bounds in cuts:
         a.plot(coord, cut_xx, color="#2a78d6", lw=2, label="$n_{xx}$ (TE)")
         a.plot(coord, cut_yy, color="#eb6834", lw=2, ls="--", label="$n_{yy}$ (TM)")

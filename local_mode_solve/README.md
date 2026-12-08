@@ -6,7 +6,7 @@ Staging folder for proofreading. Nothing outside this folder was changed: your
 | file | what it is |
 |---|---|
 | `tfln_setup.py` | `setup_jax("cpu")`: pins JAX to CPU, turns on the on-disk compile cache, checks float64. Call it **before** anything imports mpbjax. |
-| `tfln_rib.py` | `RibGeometry` (LN thickness, etch depth / slab, top width, sidewall angle, SiO2 cladding thickness incl. none / fully clad), `RibGeometryUndercut` (fully etched, air-clad ridge on a SiO2 pedestal: the oxide etched `t_undercut` deeper at the sidewall angle), `make_geometry` (picks the class from `t_undercut`), Matsuda MgO:LN in the x-cut frame, Kottke-smoothed dielectric (`RibDielectric`), `make_grid`, `align_to_grid`, and `plot_index_map` (index map + geometry outline + pixel zoom + line cuts). |
+| `tfln_rib.py` | `RibGeometry` (LN thickness, etch depth / slab, top width, sidewall angle, SiO2 cladding thickness incl. none / fully clad), `RibGeometryUndercut` (fully etched, air-clad ridge on a SiO2 pedestal: the oxide etched `t_undercut` deeper at the sidewall angle), `RibGeometryConformalClad`, their slot-pair versions `RibGeometrySlot` / `RibGeometrySlotUndercut` / `RibGeometrySlotConformalClad` (two ridges `t_gap` apart center to center), `make_geometry` (picks the class from `t_undercut`, `conformal_clad`, `t_gap`), Matsuda MgO:LN in the x-cut frame, Kottke-smoothed dielectric (`RibDielectric`), `make_grid`, `align_to_grid`, and `plot_index_map` (index map + geometry outline + pixel zoom + line cuts). |
 | `tfln_modes.py` | Solver driver, per-mode diagnostics, `run_sweep`, `ModeSweep` (HDF5 / CSV / DataFrame), `track_mode` (TE00 tracking), `richardson`, `to_si_fields`. |
 | `tfln_plots.py` | n_eff / n_g vs λ (by solver index, and by Hermite-Gaussian label with the TE00 track) and E-fields of every mode at a chosen λ. |
 | `run_checks.py` | ~5 min self-test (material frame, LN area, driver vs `Mo.solve_k`, n_g vs finite difference, power normalization, HDF5 round trip, unetched film vs the exact slab answer). All pass: `results/run_checks.log`. |
@@ -72,6 +72,21 @@ otherwise; result files (`ModeSweep.geometry`) and the cluster sweeps use that t
 geom = R.RibGeometryUndercut(t_ln=0.4, w_top=1.0, sidewall_deg=70, t_undercut=1.0)
 geom = R.align_to_grid(geom, grid, frac=1/3)          # also checks t_undercut is whole pixels
 R.plot_index_map(geom, grid, lam=1.55, fname="check_undercut.png")   # (c) zooms on the LN/pedestal corner
+```
+
+Slot pairs (`RibGeometrySlot`, `RibGeometrySlotUndercut`, `RibGeometrySlotConformalClad`): two copies
+of the ridge of `RibGeometry` / `RibGeometryUndercut` / `RibGeometryConformalClad`, centered at
+x = ±`t_gap`/2 (`t_gap` = **center-to-center** distance, a required keyword), sharing that class's
+slab, pedestal substrate or conformal coat. Overlapping ridges are allowed for the slot and the
+conformal pair (`ridge_layout`: `split`, `notch` = bases overlap, a V-shaped slot; `merged` = tops
+overlap, no slot); the undercut pair needs `t_gap > w_base` and `t_undercut <= t_undercut_max =
+(t_gap - w_base)/2 · tan(sidewall)` (the oxide etch between the pedestals at most closes into a V
+groove). `make_geometry` returns the slot version of a class for `t_gap > 0`.
+`plot_slot_examples.py` draws the three structures to `slot_geometry_examples/`.
+
+```python
+geom = R.RibGeometrySlot(t_ln=0.4, etch_depth=0.2, w_top=0.4, sidewall_deg=70, t_clad=0.4, t_gap=0.746)
+R.plot_index_map(geom, grid, lam=1.55, fname="check_slot.png")         # (c) zooms on the slot
 ```
 
 Edge cases handled: `etch_depth == t_ln` (no slab), `etch_depth == 0` (unetched film; an mpbx
