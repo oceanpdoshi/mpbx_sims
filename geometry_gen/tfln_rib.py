@@ -78,10 +78,22 @@ pedestals is the inverted trapezoid the two sloped etches leave: at most a trian
 t_undercut <= (t_gap - w_base)/2 · tan(sidewall). The coat of RibGeometrySlotConformalClad lines the
 slot; where the coats on the two inner walls meet, it fills the slot below that height.
 
+Suspended rib (RibGeometrySuspended): RibGeometry's ridge and slab (t_slab = 0 allowed: a free-standing
+ridge) with AIR above and below, no substrate and no cladding. It combines with no other option
+(undercut, conformal coat, slot pair).
+
+             |<-- w_top -->|
+              _____________          ___ y_top
+             /             \            |  etch_depth
+    ________/      LN       \________  _|_ y_slab
+   |              LN slab            |  |  t_slab = t_ln - etch_depth (0: no slab)
+   |_________________________________| _|_ y0 (LN / air)
+   air everywhere else: above, beside and below.
+
 ``make_geometry(**params)`` picks the class from the parameters: t_undercut > 0 gives a
 RibGeometryUndercut, a missing / 0 t_undercut a RibGeometry (the sweep CSVs use this toggle);
 a true ``conformal_clad`` gives a RibGeometryConformalClad; a t_gap > 0 gives the slot version
-of any of them.
+of any of them; a true ``suspended`` gives a RibGeometrySuspended.
 """
 from __future__ import annotations
 
@@ -680,6 +692,84 @@ class RibGeometryConformalClad(RibGeometry):
                    layered_slab_neff([n_o, n_sub], pol="TM", **stack))
 
 
+@dataclasses.dataclass(frozen=True)
+class RibGeometrySuspended(RibGeometry):
+    """X-cut TFLN rib SUSPENDED in air (module docstring sketch): RibGeometry's ridge and slab with
+    air above, beside and below them, no SiO2 substrate and no cladding.
+
+    Parameters: those of RibGeometry, with the same rules (0 <= etch_depth <= t_ln: etch_depth =
+    t_ln is a free-standing ridge with no slab, 0 an unetched membrane; 0 < sidewall_deg <= 90;
+    w_top > 0), plus
+    t_clad    : must be 0 (air above), the default.
+    suspended : always True. It is the tag ``as_dict()`` stores so that ``make_geometry`` (and a
+                saved ModeSweep's ``geometry``) rebuilds this class, not RibGeometry.
+    It combines with no other option: ``make_geometry`` refuses it with t_undercut > 0, a
+    conformal_clad or a t_gap > 0. ``y_sub`` stays y0 (there is no substrate; nothing is undercut).
+
+    ``cutoff_index``: n_eff must exceed 1 (air) and, for a partial etch, the modes of the
+    symmetric air | LN slab | air membrane beside the ridge.
+    """
+    t_clad: float = 0.0
+    suspended: bool = True
+
+    def __post_init__(self):
+        if not _flag_set(self.suspended):
+            raise ValueError(f"RibGeometrySuspended needs suspended = True, got {self.suspended!r} "
+                             "(use RibGeometry for a rib on a SiO2 substrate)")
+        object.__setattr__(self, "suspended", True)        # a plain bool (JSON), whatever truthy value came in
+        if self.t_clad != 0:                               # (before RibGeometry's check, whose message allows inf)
+            raise ValueError(f"RibGeometrySuspended has air above and below the LN: t_clad must be 0, got {self.t_clad}")
+        super().__post_init__()
+
+    def _clad_text(self):
+        return "none: air above and below (suspended, no substrate)"
+
+    def describe(self):
+        return (f"SUSPENDED rib: LN film t_ln = {self.t_ln:.3f} µm, etch depth = {self.etch_depth:.3f} µm "
+                f"(slab {self.t_slab:.3f} µm), w_top = {self.w_top:.3f} µm, w_base = {self.w_base:.3f} µm, "
+                f"sidewall = {self.sidewall_deg:.1f}° from horizontal; cladding: {self._clad_text()}; "
+                f"LN bottom (LN / air) at y = {self.y0:+.3f} µm")
+
+    # ---- mpbx shapes ----------------------------------------------------------------
+    def shapes(self, far=200.0):
+        """(shapes, minds): the LN ridge and slab of RibGeometry.shapes, then the background =
+        air (no SiO2 box). With a slab, the ridge-base corners touch three shapes (ridge, slab,
+        air) and get the corner average, as in RibGeometry; a free-standing ridge's base corners
+        (no slab, or one thinner than dy that holds no pixel corner) are plain LN / air Kottke
+        pixels."""
+        shapes, minds = [], []
+        if self.etch_depth > 0:          # a zero-height Trapezoid raises in mpbx: omit it
+            shapes.append(Shp.Trapezoid([0.0, self.y_slab], self.w_base, self.etch_depth,
+                                        math.radians(self.sidewall_deg)))
+            minds.append(I_LN)
+        if self.t_slab > 0:
+            shapes.append(Shp.Cuboid.make([0.0, self.y0 + 0.5 * self.t_slab], [far, self.t_slab]))
+            minds.append(I_LN)
+        minds.append(I_AIR)              # background = air above, beside and below
+        return tuple(shapes), tuple(minds)
+
+    # ---- outline / guidance cutoff (ln_mask / ln_fill are RibGeometry's: the LN is the same)
+    def outline(self, x_extent):
+        """Polylines [(x, y), ...] of the material boundaries inside ``x_extent``: the LN only.
+        The film bottom y0 is drawn across the window under a slab; a free-standing ridge (no
+        slab) is closed at its base, with air on both sides of y0 beside it."""
+        xa, xb = x_extent
+        return self._film_outline(xa, xb, substrate_line=self.t_slab > 0)
+
+    def cutoff_index(self, lam):
+        """Guidance cutoff n_eff at ``lam``: 1 (air above and below), raised for a partial etch
+        to the TE / TM modes of the symmetric air | LN slab | air membrane beside the ridge (an
+        unetched membrane has no ridge, so only the air cutoff applies, as in RibGeometry)."""
+        n_cut = 1.0
+        if self.t_slab > 0 and self.etch_depth > 0:
+            n_e, n_o = ln_indices(lam)
+            om = 1.0 / lam
+            n_cut = max(n_cut,
+                        float(slab_neff(n_e, 1.0, 1.0, self.t_slab, om, pol="TE")),
+                        float(slab_neff(n_o, 1.0, 1.0, self.t_slab, om, pol="TM")))
+        return n_cut
+
+
 # --------------------------------------------------------------------------------------
 # Slot pairs: two copies of a ridge, t_gap apart center to center (module docstring sketch)
 # --------------------------------------------------------------------------------------
@@ -1168,11 +1258,14 @@ def _flag_set(v):
 
 
 def make_geometry(**params):
-    """RibGeometry, RibGeometryUndercut, RibGeometryConformalClad or the slot version of one of
-    them from keyword parameters: a CSV row, a ``--geom`` JSON dict, or a result file's stored
-    ``geometry`` (``as_dict()``).
+    """RibGeometry, RibGeometryUndercut, RibGeometryConformalClad, the slot version of one of
+    them, or RibGeometrySuspended from keyword parameters: a CSV row, a ``--geom`` JSON dict, or a
+    result file's stored ``geometry`` (``as_dict()``).
 
-    Toggles: ``conformal_clad`` set (true / nonzero) -> RibGeometryConformalClad, with its
+    Toggles: ``suspended`` set (true / nonzero) -> RibGeometrySuspended (air above and below, with
+    its defaults for missing parameters); it combines with nothing, so a set conformal_clad, a
+    t_undercut > 0 or a t_gap > 0 alongside it raises (unset ones: 0 / None / NaN, are ignored).
+    Otherwise: ``conformal_clad`` set (true / nonzero) -> RibGeometryConformalClad, with its
     defaults for missing parameters; a t_undercut alongside it must then be unset (0 / None /
     NaN), as an undercut rib has no cladding. Otherwise ``t_undercut``: missing / None / NaN /
     0 -> RibGeometry; anything else -> RibGeometryUndercut, which raises unless t_clad = 0 and
@@ -1190,13 +1283,22 @@ def make_geometry(**params):
             gap = float(bytes(gap).decode() if isinstance(gap, (bytes, bytearray)) else gap)
         except (TypeError, ValueError):
             raise ValueError(f"t_gap = {gap!r} is not a number") from None
-    cls, params = _single_ridge_class(params)
+    cls, params = _single_ridge_class(params, gap if slot else None)
     return _SLOT_OF[cls](t_gap=gap, **params) if slot else cls(**params)
 
 
-def _single_ridge_class(params):
+def _single_ridge_class(params, t_gap=None):
     """(class, constructor parameters) of the single-ridge geometry ``make_geometry`` builds:
-    its conformal_clad / t_undercut toggles (``params`` without t_gap; modified in place)."""
+    its suspended / conformal_clad / t_undercut toggles (``params`` without t_gap; modified in
+    place). ``t_gap``: the slot pair's t_gap, if one is asked for (a suspended rib refuses it)."""
+    if _flag_set(params.pop("suspended", None)):
+        others = {k: params.pop(k, None) for k in ("conformal_clad", "t_undercut")}
+        bad = [f"{k} = {v!r}" for k, v in others.items() if _flag_set(v)]
+        bad += [f"t_gap = {t_gap!r}"] if t_gap is not None else []
+        if bad:
+            raise ValueError(f"suspended excludes {', '.join(bad)}: a suspended rib (air above and below) combines "
+                             "with nothing (no substrate to undercut, no cladding, no slot pair)")
+        return RibGeometrySuspended, params
     if _flag_set(params.pop("conformal_clad", None)):
         t_uc = params.pop("t_undercut", None)
         if _flag_set(t_uc):

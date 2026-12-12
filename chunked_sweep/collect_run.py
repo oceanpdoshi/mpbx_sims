@@ -16,7 +16,8 @@ sys.path.insert(0, HERE)
 os.environ.setdefault("HDF5_USE_FILE_LOCKING", "FALSE")
 
 import results_io as rio  # noqa: E402
-from run_geometry import CONFORMAL_KEY, GAP_KEY, GEOM_KEYS, UNDERCUT_KEY, read_geometry_csv  # noqa: E402
+from run_geometry import (CONFORMAL_KEY, GAP_KEY, GEOM_KEYS, SUSPENDED_KEY, UNDERCUT_KEY,  # noqa: E402
+                          read_geometry_csv)
 
 
 def main():
@@ -31,13 +32,14 @@ def main():
     entries = read_geometry_csv(os.path.join(run, "geometries.csv"))
     # geometry columns: t_undercut only in runs with undercut ribs (then 0 = a regular rib), conformal_clad
     # only in runs with conformal-clad ribs (1 = conformal coat t_clad thick, 0 = planar t_clad), t_gap only
-    # in runs with slot pairs (center-to-center distance of the two ridges; 0 = one ridge)
-    gkeys = list(GEOM_KEYS) + [k for k in (UNDERCUT_KEY, CONFORMAL_KEY, GAP_KEY)
+    # in runs with slot pairs (center-to-center distance of the two ridges; 0 = one ridge), suspended only in
+    # runs with suspended ribs (1 = air above and below the LN, 0 = on the SiO2 substrate)
+    gkeys = list(GEOM_KEYS) + [k for k in (UNDERCUT_KEY, CONFORMAL_KEY, GAP_KEY, SUSPENDED_KEY)
                                if any(k in e["geometry"] for e in entries)]
     for e in entries:
         gdir = os.path.join(run, e["name"])
         mpath = os.path.join(gdir, f"{e['name']}_modes.h5")
-        geo = {k: (int(bool(e["geometry"].get(k))) if k == CONFORMAL_KEY else e["geometry"].get(k, 0.0))
+        geo = {k: (int(bool(e["geometry"].get(k))) if k in (CONFORMAL_KEY, SUSPENDED_KEY) else e["geometry"].get(k, 0.0))
                for k in gkeys}
         r = dict(name=e["name"], **geo, complete=False, n_lam=0, missing_lams=None,
                  nev_escalations=None, flagged_target_lams=None, solve_hours=None, files_GB=None, folder=gdir)

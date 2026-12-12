@@ -32,7 +32,7 @@ bash chunked_sweep/supercloud/submit_geometry_sweep.sh my_geoms.csv   # many geo
 | `results_io.py` | writes the per-geometry result files and **reads them** (`load_modes`, `load_tracks`, `load_field`, `list_geometries`, `load_all_tracks`) |
 | `collect_run.py` | run-level tables over all geometries of a run (`run_summary.csv`, `all_tracks.csv`) |
 | `make_geometries.py` | writes a geometry list (CSV) from lists of widths, thicknesses, ... |
-| `geometries_example.csv` | the CSV format (incl. the optional `t_undercut` column: the rib type; `conformal_clad` and `t_gap`, slot pairs, are also optional, §4.4) |
+| `geometries_example.csv` | the CSV format (incl. the optional `t_undercut` column: the rib type; `conformal_clad`, `t_gap` (slot pairs) and `suspended` are also optional, §4.4) |
 | `analyze_results.py` | notebook-style (#%%) plotting examples |
 | `supercloud/setup_env.sh` | one-time environment setup on a login node |
 | `supercloud/submit_single_geometry.sh` | submit one geometry (also `--test`, `--dry-run`, `--resume`) |
@@ -345,6 +345,11 @@ and names it by (`..._w400_tgap745.59_sw70_...`). An undercut pair needs separat
 undercut no deeper than where the groove between its pedestals closes, `(t_gap - w_base)/2 ·
 tan(SIDEWALL_DEG)`; the check stops the script before a run folder is made otherwise.
 
+The substrate is the `SUSPENDED` setting: `0` = the rib sits on the SiO2 substrate; `1` = a
+**suspended rib** (`tfln_rib.RibGeometrySuspended`: air above and below the LN, no substrate;
+`ETCH_DEPTH=T_LN` is a free-standing ridge). It combines with nothing (`T_CLAD=0`, `T_UNDERCUT=0`,
+`CONFORMAL_CLAD=0`, `SLOT=0`); the check stops the script otherwise. Its name ends in `_suspended`.
+
 It creates `outputs/<RUN_NAME>_<date-time>/` with `geometries.csv` (one row), `run_info.txt` (git
 commits, settings, job id), `logs/`, a **copy of this repo's code** in `code/` (so editing
 `sweep_config.py` or pulling while the job waits in the queue cannot change the run; a resume uses the
@@ -389,6 +394,16 @@ A pair's window leaves `MIN_MARGIN` · λ_max beside both ridges, and the plan w
 narrower than 4 pixels (`dx`) at its widest, or when the ridge tops overlap (no slot). Run tables get a
 `t_gap` column; index a slot sweep by `t_gap` too (`analyze_sims_common.build_geometry_table` does not
 read it yet).
+
+Suspended ribs are the CSV's optional `suspended` column (empty / 0 = on the SiO2 substrate; 1 = the
+same ridge and slab with **air above and below**, no substrate: `tfln_rib.RibGeometrySuspended`;
+`etch_depth = t_ln` is a free-standing ridge with no slab). In `make_geometries.py`: `SUSPENDED =
+[True]` (or a bare `True`; `[False, True]` = both) with `T_CLAD = [0.0]`. A suspended rib combines
+with nothing: a suspended row with `t_clad != 0`, an undercut, a conformal coat or a slot pair is
+refused by the CSV reader, and `make_geometries.py` skips such combinations with a count printed.
+Names end in `_suspended`. The guidance cutoff is air (1.0), raised for a partial etch to the modes of
+the air | LN slab | air membrane beside the ridge. Run tables get a `suspended` column; a sweep that
+mixes suspended and substrate ribs needs `"suspended"` in `build_geometry_table`'s `index`.
 
 `make_geometries.py`'s `CHECK_GEOMS = True` (the default) builds every geometry of the list before
 writing the CSV, the way the jobs will short of the smoothing and the solve: its `tfln_rib` class with

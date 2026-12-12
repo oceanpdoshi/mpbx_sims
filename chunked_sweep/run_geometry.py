@@ -10,6 +10,9 @@ one set of result files per geometry.
     python run_geometry.py --out OUT --geom '{"etch_depth": 0.2, "w_top": 0.4, "sidewall_deg": 70, "t_clad": 0.4, "t_gap": 0.75}'
                                     a slot pair: two such ridges 0.75 µm apart center to center (t_gap > 0;
                                     combines with t_undercut / conformal_clad)
+    python run_geometry.py --out OUT --geom '{"etch_depth": 0.2, "w_top": 1.0, "sidewall_deg": 70, "t_clad": 0, "suspended": true}'
+                                    a suspended rib: air above and below the LN, no substrate (t_clad = 0;
+                                    combines with nothing else)
     python run_geometry.py --out OUT --geom-csv geometries.csv --row 3          one row (0-based)
     python run_geometry.py --out OUT --geom-csv geometries.csv --task 2 --n-tasks 10
                                     rows 2, 12, 22, ... (one task of a multi-geometry sweep)
@@ -93,6 +96,12 @@ CONFORMAL_KEY = "conformal_clad"
 # at most (t_gap - w_base)/2 · tan(sidewall), where the groove between the pedestals closes). A plan's
 # geometry holds the key only for a pair, so the other plans (and the runs they resume) are unchanged.
 GAP_KEY = "t_gap"
+# Optional geometry key / CSV column, the SUSPENDED toggle (tfln_rib.make_geometry): missing, empty, 0 or
+# false -> the rib sits on the SiO2 substrate; true / 1 -> SUSPENDED rib (RibGeometrySuspended: the ridge
+# and slab with air above and below, no substrate; t_slab = 0 allowed). It combines with nothing: it
+# needs t_clad = 0 and t_undercut, conformal_clad and t_gap unset. A plan's geometry holds the key only
+# for a suspended rib, so the other plans (and the runs they resume) are unchanged.
+SUSPENDED_KEY = "suspended"
 GAP_TOL = 1e-6           # µm; = tfln_rib._GAP_TOL (ridges closer than this count as touching)
 GAP_REFS = ("center", "top", "base")     # what a requested slot gap measures (t_gap_from_gap)
 SLOT_MIN_PX = 4          # the plan warns when a slot is narrower than this many pixels (dx) at its widest
@@ -134,10 +143,10 @@ def requested_t_gap(gap, ref, w_top, etch_depth, sidewall_deg):
     return t_gap
 
 
-def _conformal_requested(v):
-    """True if a conformal_clad value asks for the conformal class: as tfln_rib._flag_set reads it
-    (true / yes / nonzero; '' / 0 / false / no / none / NaN = unset), without importing JAX. An
-    unreadable value raises SystemExit rather than being guessed."""
+def _toggle_requested(v, key):
+    """True if the value ``v`` of the boolean toggle ``key`` (conformal_clad, suspended) is set: as
+    tfln_rib._flag_set reads it (true / yes / nonzero; '' / 0 / false / no / none / NaN = unset),
+    without importing JAX. An unreadable value raises SystemExit rather than being guessed."""
     if v is None:
         return False
     if isinstance(v, (bytes, bytearray)):
@@ -151,11 +160,48 @@ def _conformal_requested(v):
         try:
             v = float(s)
         except ValueError:
-            raise SystemExit(f"{CONFORMAL_KEY} = {v!r}: expected true / false / 1 / 0 (or empty)") from None
+            raise SystemExit(f"{key} = {v!r}: expected true / false / 1 / 0 (or empty)") from None
     try:
         return bool(v == v) and bool(v)
     except TypeError:                            # pd.NA: missing = unset
         return False
+
+
+def _conformal_requested(v):
+    """True if a conformal_clad value asks for the conformal class (``_toggle_requested``)."""
+    return _toggle_requested(v, CONFORMAL_KEY)
+
+
+def _suspended_requested(v):
+    """True if a suspended value asks for the suspended class (``_toggle_requested``)."""
+    return _toggle_requested(v, SUSPENDED_KEY)
+
+
+def _length_set(v):
+    """True if a length cell / value (t_undercut, t_gap) is set: not None / '' / NaN / 0. A value
+    that is not a number also counts (the caller refuses it)."""
+    if v is None or (isinstance(v, str) and not v.strip()):
+        return False
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return True
+    return x == x and x != 0
+
+
+def _suspended_conflicts(t_clad, undercut, conformal, gap):
+    """Error message if a suspended rib is combined with anything (it combines with nothing:
+    t_clad 0, no undercut, no conformal coat, no slot pair), else None. The last three are the
+    raw values (cells or plan values)."""
+    bad = [f"{k} = {v!r}" for k, v, is_set in ((UNDERCUT_KEY, undercut, _length_set(undercut)),
+                                               (CONFORMAL_KEY, conformal, _conformal_requested(conformal)),
+                                               (GAP_KEY, gap, _length_set(gap))) if is_set]
+    if t_clad != 0:
+        bad.insert(0, f"t_clad = {t_clad:g}")
+    if bad:
+        return (f"a suspended rib (air above and below the LN, no substrate) combines with nothing: it needs "
+                f"t_clad = 0 and no t_undercut / conformal_clad / t_gap, got {', '.join(bad)}")
+    return None
 
 
 def _has_conformal_shell(g):
@@ -176,23 +222,31 @@ def _fmt_nm(x):
 
 def geometry_name(g):
     """Folder / file name of a plan geometry dict, e.g. tLN400_etch400_w1800_sw73_cladSiO2; an
-    undercut rib adds _undercut<nm>, a conformal coat _conformal, a slot pair _tgap<nm> after the
-    width (t_gap: center to center)."""
+    undercut rib adds _undercut<nm>, a conformal coat _conformal, a suspended rib _suspended, a
+    slot pair _tgap<nm> after the width (t_gap: center to center)."""
     clad = "SiO2" if math.isinf(g["t_clad"]) else ("air" if g["t_clad"] == 0 else f"{_fmt_nm(g['t_clad'])}nmSiO2")
     uc = g.get(UNDERCUT_KEY) or 0
     gap = g.get(GAP_KEY) or 0
     return (f"tLN{_fmt_nm(g['t_ln'])}_etch{_fmt_nm(g['etch_depth'])}_w{_fmt_nm(g['w_top'])}"
             + (f"_tgap{_fmt_nm(gap)}" if gap else "")
             + f"_sw{g['sidewall_deg']:g}_clad{clad}" + (f"_undercut{_fmt_nm(uc)}" if uc else "")
-            + ("_conformal" if g.get(CONFORMAL_KEY) else ""))
+            + ("_conformal" if g.get(CONFORMAL_KEY) else "") + ("_suspended" if g.get(SUSPENDED_KEY) else ""))
 
 
 def plan_geometry(params):
     """The geometry dict a plan stores (and result files compare against): GEOM_KEYS, plus
     t_undercut only for an undercut rib, conformal_clad (True) only for a conformal rib with a
-    coat (``_has_conformal_shell``) and t_gap only for a slot pair. ``params``: e.g. a geometry's
+    coat (``_has_conformal_shell``), t_gap only for a slot pair and suspended (True) only for a
+    suspended rib, which combines with none of the others. ``params``: e.g. a geometry's
     ``as_dict()``."""
     g = {k: params[k] for k in GEOM_KEYS}
+    if _suspended_requested(params.get(SUSPENDED_KEY)):
+        err = _suspended_conflicts(g["t_clad"], params.get(UNDERCUT_KEY), params.get(CONFORMAL_KEY),
+                                   params.get(GAP_KEY))
+        if err:
+            raise SystemExit(err)
+        g[SUSPENDED_KEY] = True
+        return g
     if params.get(UNDERCUT_KEY):
         g[UNDERCUT_KEY] = params[UNDERCUT_KEY]
     if _conformal_requested(params.get(CONFORMAL_KEY)):
@@ -207,9 +261,11 @@ def plan_geometry(params):
 
 
 def geometry_kind(g):
-    """'rib', 'undercut rib (...)' or 'conformal-clad rib (...)' for a plan geometry dict, prefixed
-    by 'slot pair (...) of ' for a pair (log lines, submit scripts)."""
+    """'rib', 'undercut rib (...)', 'conformal-clad rib (...)' or 'suspended rib (...)' for a plan
+    geometry dict, prefixed by 'slot pair (...) of ' for a pair (log lines, submit scripts)."""
     uc = g.get(UNDERCUT_KEY) or 0
+    if g.get(SUSPENDED_KEY):
+        return "suspended rib (air above and below the LN, no substrate)"
     if uc:
         kind = f"undercut rib (SiO2 etched {uc:g} µm below the LN, no cladding)"
     elif g.get(CONFORMAL_KEY):
@@ -225,15 +281,16 @@ def geometry_kind(g):
 
 
 def kind_counts(geoms):
-    """'N geometries (a regular rib, b undercut rib, c conformal-clad rib; d of them slot pairs)'
-    for a list of plan geometry dicts (submit scripts, make_geometries.py)."""
+    """'N geometries (a regular rib, b undercut rib, c conformal-clad rib, e suspended rib; d of
+    them slot pairs)' for a list of plan geometry dicts (submit scripts, make_geometries.py)."""
     kinds = [geometry_kind(g) for g in geoms]
     n_uc = sum("undercut rib" in k for k in kinds)
     n_cc = sum("conformal-clad rib" in k for k in kinds)
+    n_su = sum(k.startswith("suspended rib") for k in kinds)
     n_sl = sum(k.startswith("slot pair") for k in kinds)
-    return (f"{len(geoms)} geometries ({len(geoms) - n_uc - n_cc} regular rib, {n_uc} undercut rib"
-            + (f", {n_cc} conformal-clad rib" if n_cc else "") + (f"; {n_sl} of them slot pairs" if n_sl else "")
-            + ")")
+    return (f"{len(geoms)} geometries ({len(geoms) - n_uc - n_cc - n_su} regular rib, {n_uc} undercut rib"
+            + (f", {n_cc} conformal-clad rib" if n_cc else "") + (f", {n_su} suspended rib" if n_su else "")
+            + (f"; {n_sl} of them slot pairs" if n_sl else "") + ")")
 
 
 def _undercut_row(g, uc_cell):
@@ -291,7 +348,9 @@ def read_geometry_csv(path):
     (t_clad: inf = fully clad, 0 = air), optional 'name', optional 't_undercut' [µm] (empty or 0 =
     regular rib; > 0 = undercut rib, see UNDERCUT_KEY), optional 'conformal_clad' (empty / 0 /
     false = planar cladding; 1 / true = conformal coat t_clad thick, see CONFORMAL_KEY), optional
-    't_gap' [µm] (empty or 0 = one ridge; > 0 = slot pair, center to center, see GAP_KEY). Blank
+    't_gap' [µm] (empty or 0 = one ridge; > 0 = slot pair, center to center, see GAP_KEY), optional
+    'suspended' (empty / 0 / false = on the SiO2 substrate; 1 / true = suspended rib, air above and
+    below, which needs t_clad = 0 and the three columns before it unset, see SUSPENDED_KEY). Blank
     lines and lines starting with # are ignored."""
     try:
         with open(path, newline="", encoding="utf-8-sig") as f:          # utf-8-sig: also a BOM from Excel
@@ -310,10 +369,21 @@ def read_geometry_csv(path):
         if missing:
             raise SystemExit(f"{path}, data row {i}: missing {missing} (header: {header})")
         g = {k: float(r[k]) for k in GEOM_KEYS}
+        try:                                     # the boolean toggles (an unreadable cell: refused with the row)
+            suspended, conformal = _suspended_requested(r.get(SUSPENDED_KEY)), _conformal_requested(r.get(CONFORMAL_KEY))
+        except SystemExit as ex:
+            raise SystemExit(f"{path}, data row {i}: {ex}") from None
+        if suspended:                            # combines with nothing: checked on the raw cells
+            err = _suspended_conflicts(g["t_clad"], r.get(UNDERCUT_KEY), r.get(CONFORMAL_KEY), r.get(GAP_KEY))
+            if err:
+                raise SystemExit(f"{path}, data row {i}: {err}")
+            g[SUSPENDED_KEY] = True
+            rows.append(dict(name=r.get("name") or geometry_name(g), geometry=g))
+            continue
         err = _undercut_row(g, r.get(UNDERCUT_KEY))
         if err:
             raise SystemExit(f"{path}, data row {i}: {err}")
-        if _conformal_requested(r.get(CONFORMAL_KEY)):
+        if conformal:
             if g.get(UNDERCUT_KEY):
                 raise SystemExit(f"{path}, data row {i}: {CONFORMAL_KEY} and {UNDERCUT_KEY} > 0 exclude each "
                                  "other (an undercut rib has no cladding)")
@@ -855,7 +925,8 @@ def main():
     ap.add_argument("--geom", default="{}", help="JSON dict of RibGeometry parameters (default geometry otherwise); "
                     "t_undercut > 0 makes it an undercut rib (RibGeometryUndercut), conformal_clad true a "
                     "conformal SiO2 coat t_clad thick (RibGeometryConformalClad), t_gap > 0 a slot pair of "
-                    "such ridges t_gap apart center to center (RibGeometrySlot*)")
+                    "such ridges t_gap apart center to center (RibGeometrySlot*), suspended true a suspended "
+                    "rib with air above and below (RibGeometrySuspended; t_clad 0, nothing else)")
     ap.add_argument("--name", default=None, help="name of the --geom geometry (default: built from its parameters)")
     ap.add_argument("--geom-csv", default=None, help="CSV geometry list (see geometries_example.csv)")
     ap.add_argument("--row", type=int, default=None, help="0-based row of --geom-csv")

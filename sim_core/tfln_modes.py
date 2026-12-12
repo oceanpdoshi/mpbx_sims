@@ -547,7 +547,9 @@ def solve_wavelength(diel: RibDielectric, lam, settings=SolverSettings(), warm=N
                 settings=settings.as_dict(),
                 material=dict(LN="mpbjax.materials.MgO_LiNbO3_matsuda (Matsuda 2015, 20 C)",
                               rotation_R=R_XCUT.tolist(), rotation_convention="eps_lab = R^T eps_crystal R",
-                              substrate_cladding="mpbjax.materials.SiO2 (Malitson)"),
+                              substrate_cladding=("none: air above and below (suspended rib)"
+                                                  if getattr(geom, "suspended", False)
+                                                  else "mpbjax.materials.SiO2 (Malitson)")),
                 created=datetime.datetime.now().isoformat(timespec="seconds"),
                 backend=jax.default_backend(),
                 devices=[str(dv) for dv in jax.devices()],

@@ -6,10 +6,10 @@ Staging folder for proofreading. Nothing outside this folder was changed: your
 | file | what it is |
 |---|---|
 | `tfln_setup.py` | `setup_jax("cpu")`: pins JAX to CPU, turns on the on-disk compile cache, checks float64. Call it **before** anything imports mpbjax. |
-| `tfln_rib.py` | `RibGeometry` (LN thickness, etch depth / slab, top width, sidewall angle, SiO2 cladding thickness incl. none / fully clad), `RibGeometryUndercut` (fully etched, air-clad ridge on a SiO2 pedestal: the oxide etched `t_undercut` deeper at the sidewall angle), `RibGeometryConformalClad`, their slot-pair versions `RibGeometrySlot` / `RibGeometrySlotUndercut` / `RibGeometrySlotConformalClad` (two ridges `t_gap` apart center to center), `make_geometry` (picks the class from `t_undercut`, `conformal_clad`, `t_gap`), Matsuda MgO:LN in the x-cut frame, Kottke-smoothed dielectric (`RibDielectric`), `make_grid`, `align_to_grid`, and `plot_index_map` (index map + geometry outline + pixel zoom + line cuts). |
+| `tfln_rib.py` | `RibGeometry` (LN thickness, etch depth / slab, top width, sidewall angle, SiO2 cladding thickness incl. none / fully clad), `RibGeometryUndercut` (fully etched, air-clad ridge on a SiO2 pedestal: the oxide etched `t_undercut` deeper at the sidewall angle), `RibGeometryConformalClad`, their slot-pair versions `RibGeometrySlot` / `RibGeometrySlotUndercut` / `RibGeometrySlotConformalClad` (two ridges `t_gap` apart center to center), `RibGeometrySuspended` (air above and below the LN, no substrate), `make_geometry` (picks the class from `t_undercut`, `conformal_clad`, `t_gap`, `suspended`), Matsuda MgO:LN in the x-cut frame, Kottke-smoothed dielectric (`RibDielectric`), `make_grid`, `align_to_grid`, and `plot_index_map` (index map + geometry outline + pixel zoom + line cuts). |
 | `tfln_modes.py` | Solver driver, per-mode diagnostics, `run_sweep`, `ModeSweep` (HDF5 / CSV / DataFrame), `track_mode` (TE00 tracking), `richardson`, `to_si_fields`. |
 | `tfln_plots.py` | n_eff / n_g vs λ (by solver index, and by Hermite-Gaussian label with the TE00 track) and E-fields of every mode at a chosen λ. |
-| `run_checks.py` | ~5 min self-test (material frame, LN area, driver vs `Mo.solve_k`, n_g vs finite difference, power normalization, HDF5 round trip, unetched film vs the exact slab answer). All pass: `results/run_checks.log`. |
+| `run_checks.py` | ~5 min self-test (material frame, LN area, driver vs `Mo.solve_k`, n_g vs finite difference, power normalization, HDF5 round trip, unetched film vs the exact slab answer; undercut, conformal-clad, slot-pair and suspended geometries). All pass: `results/run_checks.log`. |
 | `run_convergence.py` | Window-size and grid-pitch convergence study (`results/convergence/`). `--align-check` adds the production-alignment check (D); `--replot` remakes report + figure from the JSON. |
 | `run_sweep.py` | The main `#%%` script: geometry check, sweep, tracking, plots. Default = quick test 0.4–1.6 µm / 200 nm (~40 min on CPU); `--full` = 0.4–2.0 µm / 10 nm; `--batch` = files only, no windows. |
 | `postprocess_sweep.py` | Load a saved sweep (one `.h5`, or a folder of per-λ files from a cluster run), optionally re-label, track, and make all figures + CSV. No solving. |
@@ -87,6 +87,18 @@ groove). `make_geometry` returns the slot version of a class for `t_gap > 0`.
 ```python
 geom = R.RibGeometrySlot(t_ln=0.4, etch_depth=0.2, w_top=0.4, sidewall_deg=70, t_clad=0.4, t_gap=0.746)
 R.plot_index_map(geom, grid, lam=1.55, fname="check_slot.png")         # (c) zooms on the slot
+```
+
+Suspended rib (`RibGeometrySuspended`): `RibGeometry`'s ridge and slab with **air above and below**,
+no SiO2 substrate and no cladding (`t_clad` must be 0, the default). Same geometry rules as
+`RibGeometry`: `etch_depth = t_ln` is a free-standing ridge with no slab, `etch_depth = 0` an unetched
+membrane. It combines with no other option (undercut, conformal coat, slot pair). The guidance cutoff
+is 1 (air), raised for a partial etch to the modes of the air | LN slab | air membrane beside the ridge.
+`make_geometry` returns it for a true `suspended`.
+
+```python
+geom = R.RibGeometrySuspended(t_ln=0.4, etch_depth=0.2, w_top=1.0, sidewall_deg=70)
+R.plot_index_map(R.align_to_grid(geom, grid, frac=1/3), grid, lam=1.55, fname="check_suspended.png")
 ```
 
 Edge cases handled: `etch_depth == t_ln` (no slab), `etch_depth == 0` (unetched film; an mpbx

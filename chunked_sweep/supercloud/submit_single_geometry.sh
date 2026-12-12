@@ -28,11 +28,15 @@ SLOT=0                  # RIDGE COUNT: 0 = one ridge. 1 = a SLOT PAIR: two copie
 SLOT_GAP=0.200          # slot pair only: the gap between the two ridges [µm], measured as SLOT_GAP_REF says:
 SLOT_GAP_REF=base       # base = edge to edge between the ridge bases; top = between the ridge tops; center = center
                         # to center (= t_gap, what the run stores)
+SUSPENDED=0             # SUBSTRATE: 0 = the rib sits on the SiO2 substrate. 1 = a SUSPENDED rib: air above and below
+                        # the LN, no substrate (ETCH_DEPTH=T_LN: a free-standing ridge). Combines with nothing: needs
+                        # T_CLAD=0, T_UNDERCUT=0, CONFORMAL_CLAD=0, SLOT=0 (checked before anything is submitted)
 GEOM_NAME=""            # empty = built from the parameters (tLN400_etch400_w1800_sw73_cladSiO2; an undercut
                         # rib gets _undercut<nm>, e.g. tLN400_etch400_w1000_sw70_cladair_undercut1000; a
                         # conformal coat gets _conformal, e.g. tLN600_etch400_w1200_sw70_clad200nmSiO2_conformal;
                         # a slot pair gets _tgap<nm> after the width (center to center), e.g.
-                        # tLN400_etch200_w400_tgap745.59_sw70_clad400nmSiO2)
+                        # tLN400_etch200_w400_tgap745.59_sw70_clad400nmSiO2; a suspended rib gets _suspended,
+                        # e.g. tLN400_etch200_w1000_sw70_cladair_suspended)
 FIELDS=all              # all | none   (E fields: ~3 GB per geometry, README §5)
 CPUS=48                 # cores for this task (48 = one full node)
 CORES_PER_WORKER=1      # cores per mode-solver process (README §3; check with submit_benchmark.sh)
@@ -75,14 +79,19 @@ else
         1) T_GAP="$(t_gap_from_gap "$SLOT_GAP" "$SLOT_GAP_REF" "$W_TOP" "$ETCH_DEPTH" "$SIDEWALL_DEG")" || exit 1 ;;
         *) echo "ERROR: SLOT=$SLOT (0 = one ridge, 1 = slot pair)"; exit 1 ;;
     esac
+    case "$SUSPENDED" in
+        0|1) ;;
+        *) echo "ERROR: SUSPENDED=$SUSPENDED (0 = on the SiO2 substrate, 1 = suspended: air above and below)"; exit 1 ;;
+    esac
     GEOM_CSV="$(mktemp)"                                   # checked before a run folder is made
     trap 'rm -f "$GEOM_CSV"' EXIT
     {
         echo "# geometry of this run (µm, degrees; t_undercut: 0 = regular rib, > 0 = undercut rib;"
         echo "# conformal_clad: 0 = planar t_clad, 1 = conformal SiO2 coat t_clad thick;"
-        echo "# t_gap: 0 = one ridge, > 0 = slot pair this far apart center to center)"
-        echo "name,t_ln,etch_depth,w_top,sidewall_deg,t_clad,t_undercut,conformal_clad,t_gap"
-        echo "$GEOM_NAME,$T_LN,$ETCH_DEPTH,$W_TOP,$SIDEWALL_DEG,$T_CLAD,$T_UNDERCUT,$CONFORMAL_CLAD,$T_GAP"
+        echo "# t_gap: 0 = one ridge, > 0 = slot pair this far apart center to center;"
+        echo "# suspended: 0 = on the SiO2 substrate, 1 = air above and below the LN)"
+        echo "name,t_ln,etch_depth,w_top,sidewall_deg,t_clad,t_undercut,conformal_clad,t_gap,suspended"
+        echo "$GEOM_NAME,$T_LN,$ETCH_DEPTH,$W_TOP,$SIDEWALL_DEG,$T_CLAD,$T_UNDERCUT,$CONFORMAL_CLAD,$T_GAP,$SUSPENDED"
     } > "$GEOM_CSV"
     check_geometry_csv "$GEOM_CSV" || exit 1
     if [ "$MODE" = dry ]; then

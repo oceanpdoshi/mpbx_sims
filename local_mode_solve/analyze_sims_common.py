@@ -78,16 +78,24 @@ def build_geometry_table(sweep_dirs, index=("t_LN_nm", "W_wg_nm")):
     Columns: t_LN_nm, W_wg_nm, etch_depth_nm, sidewall_deg (from horizontal),
              t_clad_nm (0 = air, inf = fully clad: SiO2 to the top of the window; with any inf the column is float,
              e.g. 1350.0, instead of int),
-             t_undercut_nm (only for sweeps with undercut ribs: depth of the SiO2 etch below the LN, 0 = regular rib),
-             conformal_clad (only for sweeps with conformal coats: True = SiO2 t_clad thick on every LN face, air
-             above; False = planar t_clad). A sweep over coat thicknesses needs t_clad_nm in `index`, e.g.
+             t_undercut_nm (when any of the sweeps has undercut ribs: depth of the SiO2 etch below the LN, 0 = regular
+             rib),
+             conformal_clad (when any of the sweeps has conformal coats: True = SiO2 t_clad thick on every LN face,
+             air above; False = planar t_clad). A sweep over coat thicknesses needs t_clad_nm in `index`, e.g.
              index=("t_LN_nm", "W_wg_nm", "t_clad_nm"),
-             t_gap_nm, gap_base_nm, gap_top_nm (only for sweeps with slot pairs: two ridges t_gap_nm apart center to
-             center, 0 = one ridge; gap_base_nm / gap_top_nm = the edge-to-edge gap between the ridge bases / tops,
-             t_gap minus the base / top width, negative where the bases overlap, <NA> for one ridge). Index a slot
-             sweep by the gap it held fixed (make_geometries.py's SLOT_GAP_REF): e.g.
+             suspended (when any of the sweeps has suspended ribs: True = air above and below the LN, no substrate;
+             False = on the SiO2 substrate). Sweeps that mix both (e.g. a suspended sweep next to a substrate sweep)
+             need "suspended" in `index`,
+             t_gap_nm, gap_base_nm, gap_top_nm (when any of the sweeps has slot pairs: two ridges t_gap_nm apart
+             center to center, 0 = one ridge; gap_base_nm / gap_top_nm = the edge-to-edge gap between the ridge bases
+             / tops, t_gap minus the base / top width, negative where the bases overlap, <NA> for one ridge). Index a
+             slot sweep by the gap it held fixed (make_geometries.py's SLOT_GAP_REF): e.g.
              index=("t_LN_nm", "W_wg_nm", "gap_base_nm") for "base" (the default), "gap_top_nm" for "top",
              "t_gap_nm" for "center", or "t_gap_nm" when the sweep mixes single ridges and pairs,
+             (A sweep folder without one of these columns holds only the plain kind, and its rows read as such when
+             it is mixed with folders that have the column: t_undercut_nm 0, conformal_clad False, suspended False,
+             t_gap_nm 0 with gap_base_nm / gap_top_nm <NA>. t_undercut_nm, conformal_clad, suspended or t_gap_nm in
+             `index` is added with that plain value when no folder has it.)
              fpath_tracks (<name>_tracks.csv: tracked TE00 ... TM30 branches vs. lambda),
              fpath_modes  (<name>_modes.csv: every solved mode vs. lambda),
     minus the ones moved into the index. All lengths are rounded to 1 nm (the CSVs give um).
@@ -116,6 +124,8 @@ def build_geometry_table(sweep_dirs, index=("t_LN_nm", "W_wg_nm")):
             cols["t_undercut_nm"] = um_to_nm(summary["t_undercut"].fillna(0))
         if "conformal_clad" in summary:  # empty / 0 = planar cladding
             cols["conformal_clad"] = summary["conformal_clad"].fillna(0).astype(bool)
+        if "suspended" in summary:  # empty / 0 = on the SiO2 substrate
+            cols["suspended"] = summary["suspended"].fillna(0).astype(bool)
         if "t_gap" in summary:  # empty / 0 = one ridge
             t_gap = summary["t_gap"].fillna(0)
             sw = summary["sidewall_deg"]  # ridge base width as RibGeometry.w_base (vertical walls: w_base = w_top)
@@ -128,6 +138,21 @@ def build_geometry_table(sweep_dirs, index=("t_LN_nm", "W_wg_nm")):
         cols["fpath_modes"] = [os.path.join(sweep_dir, n, f"{n}_modes.csv") for n in summary["name"]]
         parts.append(pd.DataFrame(cols))
     geoms = pd.concat(parts, ignore_index=True)
+    # A sweep folder without one of these columns holds only the plain kind: a regular rib (t_undercut_nm 0), planar
+    # cladding (conformal_clad False), on the substrate (suspended False), one ridge (t_gap_nm 0). Mixed with folders
+    # that have the column, concat leaves NaN in its rows, which neither == 0 / == False nor .loc[..., 0] matches:
+    # fill in the plain value. A column in `index` that no folder has is added with the plain value.
+    # (gap_base_nm / gap_top_nm need nothing: <NA> is already right for one ridge, and concat keeps them Int64.)
+    for col, plain in (("t_undercut_nm", 0), ("conformal_clad", False), ("suspended", False), ("t_gap_nm", 0)):
+        if col not in geoms:
+            if col in index:
+                geoms[col] = plain
+            continue
+        filled = geoms[col].fillna(plain)
+        if isinstance(plain, bool):
+            geoms[col] = filled.astype(bool)
+        else:  # whole nm (int) as um_to_nm, after concat made the column float
+            geoms[col] = filled if np.isinf(filled).any() else filled.astype(int)
 
     missing_cols = [c for c in index if c not in geoms]
     if missing_cols:

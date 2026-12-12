@@ -1,4 +1,4 @@
-"""Fast self-checks of the TFLN mode-solve code (coarse grids, ~2-3 min on CPU).
+"""Fast self-checks of the TFLN mode-solve code (coarse grids, ~5 min on a desktop CPU).
 
     python run_checks.py
 
@@ -21,6 +21,10 @@
    x-mirror symmetry, multi pixels only at corners, outline and cut_edges, t_gap = 0 == the single
    ridge, constructor rules, make_geometry toggle, slot warning, plot_index_map, a slot mode's Ex
    peaks in the slot, HDF5 round trip
+11. suspended rib (RibGeometrySuspended, air above and below): make_geometry toggle and refusals,
+   smoothed ε == the air-clad rib's above the film and air below it, LN area, x-mirror symmetry,
+   outline, cutoff vs slab_neff, unetched membrane vs the analytic air | LN | air slab, n_eff below
+   the rib on SiO2, TE00 / TM00 guided for partial and full etch, plot_index_map, HDF5 round trip
 """
 import os
 import sys
@@ -54,12 +58,15 @@ for lam in (0.4, 1.55, 2.0):
     n = R.check_material_frame(lam, verbose=False)
     n_e, n_o = R.ln_indices(lam)
     check(f"material frame at {lam} µm", np.allclose(n, [n_e, n_o, n_o]), f"n_lab = {np.round(n, 6)}")
-# Matsuda 2015 Sellmeier written out (the Tidy3D notebook's formula)
-lam = 1.55
-no = np.sqrt(4.8898 + 0.11738 / (lam ** 2 - 0.04564) - 0.02662 * lam ** 2)
-ne = np.sqrt(4.54514 + 0.096471 / (lam ** 2 - 0.043763) - 0.021502 * lam ** 2)
-check("Matsuda Sellmeier matches mpbjax MgO_LiNbO3_matsuda", np.allclose(R.ln_indices(lam), (ne, no), atol=1e-12),
-      f"(n_e, n_o) = ({ne:.6f}, {no:.6f})")
+# Matsuda 2015 Sellmeier written out (the Tidy3D notebook's formula). Disabled: mpbjax's
+# MgO_LiNbO3_matsuda is now the VASE-perturbed fit of the Matsuda model (mpbx commit 3ae7168,
+# 2026-11-20, "Subbed in the perturbed Matsuda model"), so it no longer equals the literature formula
+# (n_e 2.12708 vs 2.12941 at 1.55 µm). Re-enable it if mpbjax is switched back to the original model.
+# lam = 1.55
+# no = np.sqrt(4.8898 + 0.11738 / (lam ** 2 - 0.04564) - 0.02662 * lam ** 2)
+# ne = np.sqrt(4.54514 + 0.096471 / (lam ** 2 - 0.043763) - 0.021502 * lam ** 2)
+# check("Matsuda Sellmeier matches mpbjax MgO_LiNbO3_matsuda", np.allclose(R.ln_indices(lam), (ne, no), atol=1e-12),
+#       f"(n_e, n_o) = ({ne:.6f}, {no:.6f})")
 
 # 2 -------------------------------------------------------------------------------------
 for geom in (R.RibGeometry(), R.RibGeometry(t_ln=0.6, etch_depth=0.3, w_top=1.2, sidewall_deg=65, t_clad=0.0)):
@@ -661,6 +668,130 @@ for gs in (R.RibGeometrySlot(**P2, t_clad=0.0, t_gap=wb2 + 0.2),
         back = M.ModeSweep.load(sw_s.save(os.path.join(tmp, "s.h5")))
         check(f"{type(gs).__name__}: HDF5 round trip keeps the geometry", back.geometry == sw_s.geometry
               and type(back.geometry) is type(gs), back.geometry.describe()[:70])
+
+# 11 ------------------------------------------------------------------------------------
+# Suspended rib (RibGeometrySuspended): RibGeometry's ridge and slab with air above and below.
+SP = dict(t_ln=0.4, etch_depth=0.2, w_top=1.0, sidewall_deg=70)
+su = R.RibGeometrySuspended(**SP)
+susp_cases = (("partial etch", su), ("full etch (free-standing ridge)", su.replace(etch_depth=0.4)),
+              ("unetched membrane", su.replace(etch_depth=0.0)))
+kinds = [type(R.make_geometry(**p)).__name__ for p in (
+    dict(SP, suspended=True), dict(SP, suspended="1"), dict(SP, suspended=np.True_),
+    dict(SP, suspended=True, t_undercut=0.0, conformal_clad=0, t_gap=float("nan")),
+    dict(SP, suspended=False, t_clad=0.0), dict(SP, suspended=float("nan"), t_clad=0.0), dict(SP, t_clad=0.0))]
+rt = R.make_geometry(**su.as_dict())
+direct = R.RibGeometrySuspended(**SP, suspended=np.True_)        # (make_geometry drops the passed value)
+check("suspended: make_geometry toggle (true / '1' / np.True_ / unset others | False / NaN / missing), round trip,"
+      " suspended stored as a JSON bool",
+      kinds == ["RibGeometrySuspended"] * 4 + ["RibGeometry"] * 3 and rt == su and type(rt) is R.RibGeometrySuspended
+      and type(direct.as_dict()["suspended"]) is bool and json.loads(json.dumps(direct.as_dict()))["suspended"] is True,
+      str(kinds))
+refusals = {}
+for kw, why in ((dict(t_clad=0.2), "t_clad must be 0"), (dict(t_clad=np.inf), "t_clad must be 0"),
+                (dict(t_clad=float("nan")), "t_clad must be 0"),
+                (dict(t_ln=0.4, etch_depth=0.4, t_undercut=1.0), "t_undercut"), (dict(conformal_clad=True), "conformal_clad"),
+                (dict(t_gap=1.5), "t_gap"), (dict(suspended="maybe"), "toggle value"),
+                # RibGeometry's own geometry rules apply to the suspended rib too
+                (dict(etch_depth=0.5), "etch_depth must be in"), (dict(t_ln=0.0, etch_depth=0.0), "t_ln must be > 0"),
+                (dict(sidewall_deg=0.0), "sidewall_deg must be in"), (dict(sidewall_deg=95.0), "sidewall_deg must be in"),
+                (dict(w_top=0.0), "w_top must be > 0")):
+    try:
+        R.make_geometry(**dict(dict(SP, suspended=True), **kw))
+        refusals[str(kw)] = "ACCEPTED"
+    except ValueError as ex:
+        if why not in str(ex):
+            refusals[str(kw)] = f"wrong reason: {ex}"
+for kw in (dict(suspended=False), dict(t_clad=1.0), dict(etch_depth=0.5), dict(w_top=-1.0)):
+    try:
+        R.RibGeometrySuspended(**dict(SP, **kw))
+        refusals[f"constructor {kw}"] = "ACCEPTED"
+    except ValueError:
+        pass
+check("suspended: refuses t_clad != 0 (0.2 / inf / NaN), an undercut, a conformal coat, a slot pair, a bad toggle, "
+      "suspended=False, and RibGeometry's invalid geometries, each for the right reason", not refusals, str(refusals))
+
+# Smoothed ε: above the film's bottom plane it is exactly the air-clad rib's (same shapes there);
+# below it, air; no SiO2 anywhere. Plus the LN area, x-mirror symmetry and the outline.
+g_su = R.make_grid(5.0, 3.0, 0.025)
+xs_u, ys_u = R.grid_coords(g_su)
+dyu, dxu = g_su.Ly / g_su.Ny, g_su.Lx / g_su.Nx
+n_e1, n_o1 = R.ln_indices(1.0)
+mir = (g_su.Nx - np.arange(g_su.Nx)) % g_su.Nx
+for name, gc in susp_cases:
+    ga = R.align_to_grid(gc, g_su, frac=1 / 3, warn=False)
+    e_s = R.RibDielectric(ga, g_su).at(1.0)["eps"]
+    e_a = R.RibDielectric(R.RibGeometry(**{k: v for k, v in ga.as_dict().items() if k != "suspended"}), g_su).at(1.0)["eps"]
+    above = ys_u - dyu / 2 > ga.y0 + 1e-9
+    below = ys_u + dyu / 2 < ga.y0 - 1e-9
+    same_above = np.array_equal(e_s[..., above], e_a[..., above])
+    air_below = np.array_equal(e_s[..., below], np.broadcast_to(np.eye(3)[:, :, None, None], e_s[..., below].shape))
+    area = ((e_s[2, 2] - 1.0) / (n_o1 ** 2 - 1.0)).sum() * dxu * dyu
+    exact = 0.5 * (ga.w_top + ga.w_base) * ga.etch_depth + ga.t_slab * g_su.Lx
+    sym = max(float(np.abs(e_s[i, i] - e_s[i, i][mir]).max()) for i in range(3))
+    lines = ga.outline((xs_u[0], xs_u[-1]))
+    y0_line = any(np.allclose(y, ga.y0) and np.ptp(x) > 0.9 * g_su.Lx for x, y in lines)
+    check(f"suspended ({name}): ε = air-clad rib's above the film, air below; LN area; mirror symmetry; outline",
+          same_above and air_below and abs(area - exact) < 5e-3 * exact and sym < 1e-12 and y0_line == (ga.t_slab > 0),
+          f"LN area {area:.6f} vs {exact:.6f} µm²; |Δε| mirror {sym:.1e}; film-bottom line drawn: {y0_line}")
+
+# Guidance cutoff: air, raised for a partial etch to the air | LN | air slab modes
+n_e, n_o = R.ln_indices(1.55)
+ref = max(1.0, float(slab_neff(n_e, 1.0, 1.0, su.t_slab, 1 / 1.55, pol="TE")),
+          float(slab_neff(n_o, 1.0, 1.0, su.t_slab, 1 / 1.55, pol="TM")))
+cuts = [gc.cutoff_index(1.55) for _, gc in susp_cases]
+# ... and where the membrane's TM mode is the higher one (thick slab, short λ), the TM term sets it
+thick = R.RibGeometrySuspended(t_ln=0.6, etch_depth=0.2, w_top=1.2, sidewall_deg=70)       # 0.4 µm membrane
+ne6, no6 = R.ln_indices(0.6)
+te6, tm6 = (float(slab_neff(n, 1.0, 1.0, thick.t_slab, 1 / 0.6, pol=p)) for n, p in ((ne6, "TE"), (no6, "TM")))
+check("suspended: cutoff = air | LN slab | air modes (partial etch; the TM term where it dominates), 1.0 (full "
+      "etch, unetched)", abs(cuts[0] - ref) < 1e-12 and cuts[1:] == [1.0, 1.0] and tm6 > te6
+      and abs(thick.cutoff_index(0.6) - tm6) < 1e-12,
+      f"{[round(c, 5) for c in cuts]} at 1.55 µm; 0.4 µm membrane at 0.6 µm: TE {te6:.5f} < TM {tm6:.5f} = cutoff")
+
+# An unetched suspended membrane is a symmetric air | LN | air slab: exact answer (as section 7)
+for lam in (0.6, 1.55):
+    g_f = R.make_grid(0.5, 4.0, 0.125, 0.0125)                     # thin periodic strip: x-invariant
+    d_f = R.RibDielectric(R.align_to_grid(su.replace(etch_depth=0.0), g_f, frac=1 / 3), g_f).at(lam)
+    km_f, ev_f, _ = M.solve_k_checked(1 / lam, d_f["einv"], g_f, 2, k_tol=1e-10, eig_tol=1e-10)
+    ne_l, no_l = R.ln_indices(lam)
+    exact = {"TE": float(slab_neff(ne_l, 1.0, 1.0, su.t_ln, 1 / lam, pol="TE")),
+             "TM": float(slab_neff(no_l, 1.0, 1.0, su.t_ln, 1 / lam, pol="TM"))}
+    dyf = g_f.Ly / g_f.Ny
+    for k, ev in zip(km_f, ev_f):
+        Ef = np.asarray(Mo.e_field(k, ev, d_f["einv"], d_f["nng"], g_f))
+        pol = "TE" if (abs(Ef[0]) ** 2).sum() > (abs(Ef[1]) ** 2).sum() else "TM"
+        err = k * lam - exact[pol]
+        check(f"suspended membrane vs analytic air | LN | air slab, {pol} at {lam} µm", abs(err) < 2.5 * dyf ** 2,
+              f"n_eff {k * lam:.6f} vs {exact[pol]:.6f}: error {err:+.1e} = {err / dyf ** 2:+.2f}·dy²")
+
+# Modes: TE00 / TM00 guided + converged for a partial and a full etch, below the same rib on SiO2
+# (air replacing the substrate lowers ε), above the cutoff; the result file reloads the class. (The
+# partial etch is a thicker rib: on SP's 0.2 µm membrane the TM00 falls below the membrane's TE mode.)
+g_m = R.make_grid(4.8, 4.0, 0.04)
+for name, gc in (("partial etch", R.RibGeometrySuspended(t_ln=0.6, etch_depth=0.4, w_top=1.2, sidewall_deg=70)),
+                 susp_cases[1]):
+    nf = {}
+    for label, g in (("suspended", gc), ("on SiO2", R.RibGeometry(**{k: v for k, v in gc.as_dict().items()
+                                                                     if k != "suspended"}))):
+        sw_u, _ = M.solve_wavelength(R.RibDielectric(R.align_to_grid(g, g_m, frac=1 / 3, warn=False), g_m), 1.55, st)
+        pick = {p: int(np.flatnonzero((sw_u.te_frac[0] >= 0.5) == (p == "TE"))[0]) for p in ("TE", "TM")}
+        nf[label] = {p: float(sw_u.neff[0, j]) for p, j in pick.items()}
+        if label == "suspended":
+            ok = all(sw_u.guided[0, j] and sw_u.converged[0, j] for j in pick.values())
+            cut = sw_u.n_cutoff[0]
+            with tempfile.TemporaryDirectory() as tmp:
+                back = M.ModeSweep.load(sw_u.save(os.path.join(tmp, "u.h5")))
+            rt_ok = back.geometry == sw_u.geometry and type(back.geometry) is R.RibGeometrySuspended
+    check(f"suspended ({name}): TE00 / TM00 guided + converged, n_eff below the rib on SiO2, HDF5 round trip",
+          ok and rt_ok and all(cut < nf["suspended"][p] < nf["on SiO2"][p] for p in ("TE", "TM")),
+          "; ".join(f"{p}: {nf['suspended'][p]:.5f} < {nf['on SiO2'][p]:.5f}" for p in ("TE", "TM")) + f" (cutoff {cut:.4f})")
+
+n_fig = 0
+for _, gc in susp_cases:
+    fig = R.plot_index_map(R.align_to_grid(gc, g_su, frac=1 / 3, warn=False), g_su, lam=1.55)
+    n_fig += len(fig.axes) > 0
+    plt.close(fig)
+check("suspended: plot_index_map draws all 3 cases", n_fig == 3, f"{n_fig} figures")
 
 print("\nALL CHECKS PASSED" if ok_all else "\nSOME CHECKS FAILED")
 sys.exit(0 if ok_all else 1)

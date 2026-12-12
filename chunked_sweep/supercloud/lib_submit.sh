@@ -17,8 +17,9 @@ check_env() {
 
 # check_geometry_csv CSV: read and check a geometry list exactly as the jobs will (run_geometry.py's
 # read_geometry_csv; no JAX, seconds) and print each geometry's rib type (regular / undercut /
-# conformal-clad, single ridge or slot pair), so a bad row (e.g. t_undercut > 0 with a cladding or a
-# slab, or an undercut slot pair whose ridges overlap) stops the script before anything is submitted.
+# conformal-clad / suspended, single ridge or slot pair), so a bad row (e.g. t_undercut > 0 with a
+# cladding or a slab, an undercut slot pair whose ridges overlap, or a suspended rib with a cladding)
+# stops the script before anything is submitted.
 # The --dry-run of the submit scripts goes further: it builds every geometry and its chunk grids.
 check_geometry_csv() {
     HDF5_USE_FILE_LOCKING=FALSE PYTHONNOUSERSITE=1 "$PY" - "$REPO/chunked_sweep" "$1" <<'EOF'

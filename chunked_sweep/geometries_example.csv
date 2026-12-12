@@ -5,6 +5,7 @@
 # [µm] below the LN at the sidewall angle (needs t_clad = 0 and etch_depth = t_ln), e.g. the last row
 # Two more optional columns: conformal_clad (1 = a SiO2 coat t_clad thick on every LN face, air above) and
 # t_gap (empty / 0 = one ridge; > 0 = a slot pair: two copies of the ridge this far apart CENTER TO CENTER)
+# One more: suspended (1 = air above and below the LN, no substrate; needs t_clad = 0 and none of the others)
 name,t_ln,etch_depth,w_top,sidewall_deg,t_clad,t_undercut
 ,0.400,0.400,1.800,73,inf,
 ,0.400,0.400,1.600,73,inf,

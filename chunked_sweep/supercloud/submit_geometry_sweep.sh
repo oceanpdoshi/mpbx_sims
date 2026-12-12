@@ -8,9 +8,10 @@
 #   bash chunked_sweep/supercloud/submit_geometry_sweep.sh my_geoms.csv
 #   bash chunked_sweep/supercloud/submit_geometry_sweep.sh my_geoms.csv --dry-run
 #
-# The CSV picks every geometry's type: t_undercut (undercut rib), conformal_clad (conformal coat) and
+# The CSV picks every geometry's type: t_undercut (undercut rib), conformal_clad (conformal coat),
 # t_gap (> 0: a slot pair, the two ridges this far apart center to center; make_geometries.py's SLOT /
-# SLOT_GAP lists write it). Single ridges and slot pairs can share one CSV.
+# SLOT_GAP lists write it) and suspended (1: air above and below the LN, no substrate; make_geometries.py's
+# SUSPENDED list). Single ridges, slot pairs and suspended ribs can share one CSV.
 #   bash chunked_sweep/supercloud/submit_geometry_sweep.sh --resume outputs/<run folder>
 #
 # The SuperCloud docs prefer LLsub "triples" over large job arrays (fewer log files, whole-node

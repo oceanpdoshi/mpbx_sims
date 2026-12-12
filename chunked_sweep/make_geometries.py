@@ -19,6 +19,10 @@ SLOT_GAP apart as SLOT_GAP_REF measures it. The CSV gets their center-to-center 
 column (the jobs' toggle: empty / 0 = one ridge). An undercut pair needs separate ridges and an
 undercut no deeper than where the groove between its pedestals closes; other combinations are
 skipped, with a count printed.
+SUSPENDED picks ribs on the SiO2 substrate and / or SUSPENDED ribs: the same ridge and slab (t_slab = 0
+allowed) with air above and below, no substrate (tfln_rib.RibGeometrySuspended; CSV column suspended).
+A suspended rib combines with nothing: only T_CLAD = 0, no undercut, no conformal coat and no slot pair;
+other suspended combinations are skipped, with a count printed.
 CHECK_GEOMS builds every geometry the way the jobs will (no solve) before the CSV is written, so a
 geometry that cannot be built stops here instead of in a cluster job.
 """
@@ -51,6 +55,14 @@ SLOT_GAP = [0.200]                      # slot pairs only: the gap between the t
 SLOT_GAP_REF = "base"                   # "base" = edge to edge between the ridge BASES (at the slab / substrate,
                                         # the narrowest point for separate ridges); "top" = edge to edge between
                                         # the ridge tops; "center" = center to center (= the CSV's t_gap)
+SUSPENDED = [False]                     # SUBSTRATE: False = the rib sits on the SiO2 substrate; True = SUSPENDED rib,
+                                        # air above and below the LN (no substrate; etch fraction 1.0 = a free-standing
+                                        # ridge). Combines with nothing: only with T_CLAD = 0, T_UNDERCUT = 0, no
+                                        # conformal coat and no slot pair (other combinations are skipped, with a count
+                                        # printed; with T_CLAD = 0 a CONFORMAL True is no coat, and with etch fraction 0
+                                        # a SLOT True is no pair, so those give plain suspended rows, with a note).
+                                        # [False, True] = both; a bare True works too. e.g. suspended sweep:
+                                        # SUSPENDED = True; T_CLAD = [0.0]
 
 CHECK_GEOMS = True                      # before writing the CSV, build every geometry as the jobs will: its
                                         # tfln_rib class (with all of its parameter checks), its mpbx shapes,
@@ -74,7 +86,7 @@ def slot_choices():
     """[(slot?, gap as SLOT_GAP_REF measures it, or None)]: one ridge, and / or one pair per SLOT_GAP."""
     if SLOT_GAP_REF not in RG.GAP_REFS:
         raise SystemExit(f"SLOT_GAP_REF = {SLOT_GAP_REF!r}: expected one of {RG.GAP_REFS}")
-    slots = [bool(s) for s in _as_list(SLOT)]
+    slots = [RG._toggle_requested(s, "SLOT") for s in _as_list(SLOT)]     # (a string 'False' is False)
     if not slots:
         raise SystemExit("SLOT is empty: [False] = single ridges, [True] = slot pairs, [False, True] = both")
     out = [(False, None)] if False in slots else []
@@ -125,17 +137,28 @@ def check(entries):
 
 def main():
     out = sys.argv[1] if len(sys.argv) > 1 else "geometries.csv"
-    rows, skipped, skipped_cc, demoted, skipped_slot, film_pairs = [], 0, 0, 0, {}, 0
-    for t, ef, w, sw, tc, uc, cf, (slot, gap) in itertools.product(T_LN, ETCH_FRACTION, W_TOP, SIDEWALL_DEG, T_CLAD,
-                                                                    T_UNDERCUT, CONFORMAL, slot_choices()):
+    rows, skipped, skipped_cc, demoted, skipped_slot, film_pairs, skipped_su, su_noop = [], 0, 0, 0, {}, 0, 0, 0
+    suspended = [RG._toggle_requested(s, "SUSPENDED") for s in _as_list(SUSPENDED)]   # (a string 'False' is False)
+    if not suspended:
+        raise SystemExit("SUSPENDED is empty: [False] = on the SiO2 substrate, [True] = suspended, [False, True] = both")
+    for t, ef, w, sw, tc, uc, cf, (slot, gap), su in itertools.product(T_LN, ETCH_FRACTION, W_TOP, SIDEWALL_DEG,
+                                                                        T_CLAD, T_UNDERCUT, CONFORMAL, slot_choices(),
+                                                                        sorted(set(suspended))):
         # round to 1 pm / 1e-6 deg: lists built by repeated addition carry float noise
         # (0.40800000000000003), and an unrounded t_ln next to a rounded etch leaves a
         # ~1e-17 µm "slab" that the geometry treats as a real layer
         t, w, sw, tc, uc = (round(float(v), 6) for v in (t, w, sw, tc, uc))
         etch = round(t * ef, 6)
-        cf = bool(cf)
+        cf = RG._toggle_requested(cf, "CONFORMAL")
         if uc < 0:
             raise SystemExit(f"T_UNDERCUT: {uc} < 0 (0 = regular rib, > 0 = undercut depth in µm)")
+        if su:                                    # a suspended rib combines with nothing (a conformal coat of
+            coat = cf and etch > 0 and 0 < tc < math.inf     # 0 / inf, or a pair on an unetched film, is none)
+            if tc != 0 or uc > 0 or coat or (slot and etch > 0):
+                skipped_su += 1
+                continue
+            su_noop += cf or slot                 # a coat of 0, or a pair on an unetched film: none at all
+            cf, slot = False, False
         if uc > 0 and (tc != 0 or etch != t):     # an undercut rib has no cladding and no slab
             skipped += 1
             continue
@@ -161,7 +184,7 @@ def main():
                 print(f"note: {name} = {th:.4f} µm is not a multiple of dy = {1e3 * dy:.3f} nm "
                       f"(t_ln={t}, etch fraction={ef})")
         row = dict(name="", t_ln=t, etch_depth=etch, w_top=w, sidewall_deg=sw, t_clad=tc, t_undercut=uc,
-                   conformal_clad=int(cf), t_gap=t_gap)
+                   conformal_clad=int(cf), t_gap=t_gap, suspended=int(su))
         if row not in rows:                       # (a demoted conformal row can repeat a planar one)
             rows.append(row)
     if skipped:
@@ -177,11 +200,19 @@ def main():
     if film_pairs:
         print(f"note: {film_pairs} slot-pair combination(s) with etch fraction 0 are an unetched film (no ridges to "
               "pair): written as single-ridge rows (duplicates dropped)")
+    if su_noop:
+        print(f"note: {su_noop} suspended combination(s) with CONFORMAL (t_clad 0) or SLOT (etch fraction 0) have no coat "
+              "or pair: written as plain suspended rows (duplicates dropped)")
+    if skipped_su:
+        print(f"skipped {skipped_su} suspended combination(s) with t_clad != 0, t_undercut > 0, a conformal coat or a "
+              "slot pair (a suspended rib has air above and below and combines with nothing)")
     if not rows:
-        raise SystemExit("no geometries (check T_UNDERCUT / CONFORMAL / SLOT against T_CLAD / ETCH_FRACTION / SLOT_GAP)")
+        raise SystemExit("no geometries (check T_UNDERCUT / CONFORMAL / SLOT / SUSPENDED against T_CLAD / ETCH_FRACTION "
+                         "/ SLOT_GAP)")
     n_cc = sum(r["conformal_clad"] for r in rows)
     n_sl = sum(r["t_gap"] > 0 for r in rows)
-    for key, n in (("conformal_clad", n_cc), ("t_gap", n_sl)):
+    n_su = sum(r["suspended"] for r in rows)
+    for key, n in (("conformal_clad", n_cc), ("t_gap", n_sl), ("suspended", n_su)):
         if not n:                                 # no such row: the CSV format of before
             for r in rows:
                 del r[key]
@@ -193,7 +224,9 @@ def main():
                     + ("; conformal_clad 1 = SiO2 coat t_clad thick on every LN face (air above), 0 = planar t_clad"
                        if n_cc else "")
                     + (f"; t_gap 0 = one ridge, > 0 = slot pair this far apart center to center (made from "
-                       f"SLOT_GAP {SLOT_GAP_REF} gaps)" if n_sl else "") + "\n")
+                       f"SLOT_GAP {SLOT_GAP_REF} gaps)" if n_sl else "")
+                    + ("; suspended 1 = air above and below the LN (no substrate), 0 = on the SiO2 substrate"
+                       if n_su else "") + "\n")
             w = csv.DictWriter(f, fieldnames=list(rows[0]))
             w.writeheader()
             w.writerows(rows)
