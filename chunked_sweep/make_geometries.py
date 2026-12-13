@@ -38,7 +38,7 @@ import sweep_config as C
 import run_geometry as RG               # (no JAX at import; check_geometries imports it)
 
 T_LN = [0.400]                          # LN film thickness
-ETCH_FRACTION = [1.0]                   # etch depth / t_ln (1.0 = fully etched, no slab)
+ETCH_FRACTION = np.arange(0.050, 0.400+0.050/2.0, 0.050)/0.400          # etch depth / t_ln (1.0 = fully etched, no slab)
 W_TOP = np.arange(0.3, 2.05, 0.100)     # ridge top width
 SIDEWALL_DEG = [70.0]                   # sidewall angle from horizontal (90 = vertical)
 # T_CLAD = [1.350]                      # cladding (SiO2 top t_clad above the ridge top)
@@ -46,8 +46,8 @@ T_UNDERCUT = [0]                        # RIB TYPE: 0 = regular rib; > 0 = under
                                         # [µm] below the LN (only combined with t_clad 0 and etch fraction
                                         # 1.0; other combinations are skipped, with a count printed).
                                         # e.g. undercut sweep: T_CLAD = [0.0]; T_UNDERCUT = [0.5, 1.0]
-CONFORMAL = [True]                              # False = planar (SiO2 top t_clad above the ridge top)
-T_CLAD = np.arange(0.05, 0.35+0.05/2.0, 0.05)   # conformal: coat thickness on every LN face
+CONFORMAL = [False]                     # False = planar (SiO2 top t_clad above the ridge top)
+T_CLAD = [0]                            # conformal: coat thickness on every LN face
 SLOT = [False]                          # RIDGE COUNT: False = one ridge; True = a SLOT PAIR (two copies of the
                                         # ridge side by side); [False, True] = both (a bare True / False works
                                         # too). e.g. slot sweep: SLOT = [True]; SLOT_GAP = [0.1, 0.15, 0.2]
@@ -55,7 +55,7 @@ SLOT_GAP = [0.200]                      # slot pairs only: the gap between the t
 SLOT_GAP_REF = "base"                   # "base" = edge to edge between the ridge BASES (at the slab / substrate,
                                         # the narrowest point for separate ridges); "top" = edge to edge between
                                         # the ridge tops; "center" = center to center (= the CSV's t_gap)
-SUSPENDED = [False]                     # SUBSTRATE: False = the rib sits on the SiO2 substrate; True = SUSPENDED rib,
+SUSPENDED = [True]                     # SUBSTRATE: False = the rib sits on the SiO2 substrate; True = SUSPENDED rib,
                                         # air above and below the LN (no substrate; etch fraction 1.0 = a free-standing
                                         # ridge). Combines with nothing: only with T_CLAD = 0, T_UNDERCUT = 0, no
                                         # conformal coat and no slot pair (other combinations are skipped, with a count
