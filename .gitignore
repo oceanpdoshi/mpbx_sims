@@ -6,6 +6,7 @@ local_mode_solve/dispersion_error_results/
 local_mode_solve/airclad_sim_results/
 local_mode_solve/undercut_sim_results/
 local_mode_solve/conformal_clad_sim_results/
+local_mode_solve/petch_airclad_sim_results/
 local_mode_solve/eta_calc_results/
 local_mode_solve/sfg_tuning_results/
 local_mode_solve/dfg_tuning_results/
@@ -13,6 +14,8 @@ local_mode_solve/sfg_2799_results/
 local_mode_solve/sfg_airclad_results/
 
 local_mode_solve/slot_geometry_examples/
+
+local_mode_solve/results/
 
 # cluster run folders (chunked_sweep/supercloud/*.sh write to <repo>/outputs by default)
 chunked_sweep/results/

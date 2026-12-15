@@ -681,10 +681,11 @@ def plot_sfg2d_transfer(dev, curve, geom_label, L_pol_mm, colors, curve_col="W_w
 # 2D-SFG jobs for run_jobs (analyze_sims_common.py): run one per geometry / device, in parallel worker processes
 # ============================================================================ #
 def sfg2d_geometry_job(geom, lam_grid_nm, stitch, edge_margin_nm, te_frac_min, ng_gap_max, merge_nm, grad_tol,
-                       label_step_um=None, fine_step_um=None, dpi=None, keep_fig=False):
+                       label_step_um=None, fine_step_um=None, dpi=None, keep_fig=False, repick=False):
     """
     The 2D SFG of one geometry, as one job. geom = (fpath_tracks, geom_label, save_path): its TE00 track is read from
-    fpath_tracks (read_tracks; stitch: make it continuous across the chunk seams), its Delta_k(lambda_1, lambda_2) map
+    fpath_tracks (read_tracks; stitch: make it continuous across the chunk seams; repick: replace the solver's picks of
+    slab modes by the rib mode, for partially etched ribs), its Delta_k(lambda_1, lambda_2) map
     computed on lam_grid_nm (sfg2d_maps) and its 2D flat points found (sfg2d_flat_points with edge_margin_nm,
     te_frac_min, ng_gap_max, merge_nm, grad_tol). If save_path (an .svg path, or None) or keep_fig: the map figure
     (plot_sfg2d_map with geom_label, label_step_um, fine_step_um), saved to save_path (dpi, default DPI; transparent).
@@ -692,7 +693,7 @@ def sfg2d_geometry_job(geom, lam_grid_nm, stitch, edge_margin_nm, te_frac_min, n
     open figure if keep_fig (of use only when run in this process), else None.
     """
     fpath_tracks, geom_label, save_path = geom
-    te00 = asc.read_tracks(fpath_tracks, "TE00", stitch)
+    te00 = asc.read_tracks(fpath_tracks, "TE00", stitch, repick)
     maps = sfg2d_maps(te00, lam_grid_nm)
     flat = sfg2d_flat_points(te00, maps, edge_margin_nm, te_frac_min, ng_gap_max, merge_nm, grad_tol)
     fig = None
@@ -707,20 +708,20 @@ def sfg2d_geometry_job(geom, lam_grid_nm, stitch, edge_margin_nm, te_frac_min, n
 
 
 def sfg2d_device_job(dev, L_um, lam_tf_nm, stitch, te_frac_min, ng_gap_max, L_pol_mm, curve_col, legend_title,
-                     dpi=None, keep_fig=False):
+                     dpi=None, keep_fig=False, repick=False):
     """
     The SFG transfer function of one device poled at a 2D flat point, as one job. dev = (fpath_tracks, flat_pt, keys,
     geom_label, color, save_path): flat_pt is a sfg2d_flat_points row of the geometry whose TE00 track is in
-    fpath_tracks (read_tracks with stitch); its transfer function is sfg2d_transfer with L_um, lam_tf_nm, te_frac_min,
-    ng_gap_max. keys: the device-table columns to put first (the geometry, x_point 'black' / 'red'; with curve_col).
+    fpath_tracks (read_tracks with stitch and repick); its transfer function is sfg2d_transfer with L_um, lam_tf_nm,
+    te_frac_min, ng_gap_max. keys: the device-table columns to put first (the geometry, x_point 'black' / 'red'; with curve_col).
     If save_path or keep_fig: its figure (plot_sfg2d_transfer with geom_label, L_pol_mm, the color of its curve_col
     value, legend_title), saved to save_path (dpi, default DPI; transparent).
     Returns (row, curve, fig): row = keys + the sfg2d_transfer info (one device-table row); curve = its transfer
     function; fig = the open figure if keep_fig, else None.
     """
     fpath_tracks, flat_pt, keys, geom_label, color, save_path = dev
-    curve, info = sfg2d_transfer(asc.read_tracks(fpath_tracks, "TE00", stitch), flat_pt, L_um, lam_tf_nm, te_frac_min,
-                                 ng_gap_max)
+    curve, info = sfg2d_transfer(asc.read_tracks(fpath_tracks, "TE00", stitch, repick), flat_pt, L_um, lam_tf_nm,
+                                 te_frac_min, ng_gap_max)
     row = {**keys, **info}
     fig = None
     if save_path is not None or keep_fig:

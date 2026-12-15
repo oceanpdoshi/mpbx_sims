@@ -208,20 +208,96 @@ def stitch_chunks(track, seams):
     return pd.concat(parts) if parts else track
 
 
-def read_tracks(fpath_tracks, target="TE00", stitch=True):
+# Re-picking tracked modes (read_tracks with repick=True). The solver tracks a target by taking, at each wavelength,
+# the guided mode with that label and the purest polarization. In partially etched ribs the slab beside the ridge also
+# holds guided, laterally extended modes that the node count can label TE00 too, and one of them can be marginally
+# purer than the rib mode: the track then jumps to it (n_eff ~0.2-0.4 lower) for a few wavelengths.
+REPICK_TARGETS = ("TE00",)  # only these branches are re-picked: validated on TE00 (the ridge TE00 is the best-confined
+                            # TE00-labelled mode). Not on higher-order or TM branches, where at TE/TM anticrossings the
+                            # best-confined same-label mode can be the other hybrid branch (a jump of ~0.03 in TM00)
+REPICK_EDGE_FRAC = 1e-5  # picks with more |E|^2 than this at the window edge are re-checked (the solver's own
+                         # 'field at window edge' flag, chunked_sweep/sweep_config.py EDGE_FLAG)
+REPICK_EDGE_RATIO = 10   # ... and replaced by a mode with the same label whose edge_frac is at least this many times lower
+SEAM_DNEFF_MAX = 1e-2    # a chunk seam with |dn_eff| above this compared two different modes (seams are ~1e-6-1e-3)
+
+
+def repick_tracks(track, modes):
+    """
+    Undo the solver's picks of laterally extended (slab-like) modes in a track (read_tracks rows; only the targets in
+    REPICK_TARGETS are re-picked, other rows are kept as solved), using every solved mode of the geometry (read_modes).
+    Where a pick has edge_frac > REPICK_EDGE_FRAC (field at the window edge) and another guided mode at that wavelength
+    has the same label and an edge_frac at least REPICK_EDGE_RATIO times lower, the best-confined such mode (smallest
+    edge_frac) replaces it: mode, neff, ng, te_frac, edge_frac and flags are taken from it. A guided ridge mode is the
+    better-confined one; a pick with field at the window edge and no such alternative (e.g. a shallow etch, whose rib
+    mode itself reaches far into the slab) is kept.
+    Adds columns repicked (bool) and solver_mode (the solver's pick).
+    """
+    track = track.copy()
+    track["solver_mode"] = track["mode"]
+    track["repicked"] = False
+    track["flags"] = track["flags"].astype(object)  # all-empty flags read as float NaN
+    cand = modes[modes["guided"].astype(bool)].set_index(["lam_nm", "label"]).sort_index()
+    check = (track["edge_frac"].to_numpy() > REPICK_EDGE_FRAC) & track["target"].isin(REPICK_TARGETS).to_numpy()
+    for i in np.flatnonzero(check):
+        p = track.iloc[i]
+        key = (p["lam_nm"], p["target"])
+        if key not in cand.index:
+            continue
+        c = cand.loc[[key]]
+        c = c[(c["mode"] != p["mode"]) & (c["chunk"] == p["chunk"])
+              & (c["edge_frac"] * REPICK_EDGE_RATIO <= p["edge_frac"])]
+        if c.empty:
+            continue
+        best = c.iloc[int(np.argmin(c["edge_frac"].to_numpy()))]
+        note = f"re-picked (solver: mode {p['mode']}, edge {p['edge_frac']:.1e})"
+        flags = best["flags"] if isinstance(best["flags"], str) and best["flags"] else ""
+        j = track.index[i]
+        track.loc[j, ["mode", "neff", "ng", "te_frac", "edge_frac"]] = [best["mode"], best["neff"], best["ng"],
+                                                                         best["te_frac"], best["edge_frac"]]
+        track.loc[j, "flags"] = f"{note}; {flags}" if flags else note
+        track.loc[j, "repicked"] = True
+    return track
+
+
+def seams_for_repicked(seams, track):
+    """
+    The chunk seams (read_seams) usable with a re-picked track (repick_tracks): a seam of a target is unusable if the
+    track's point at the seam wavelength was re-picked (the solver measured the seam on the mode it had picked, and the
+    track stores the lower chunk's solve there), or if |dn_eff| > SEAM_DNEFF_MAX (the two chunks' picks were different
+    modes). Unusable seams get dneff = dng = 0, so stitch_chunks leaves that seam's step as solved and still aligns the
+    chunks above it to each other. Adds column dropped (bool).
+    """
+    seams = seams.copy()
+    rep = set(zip(track.loc[track["repicked"], "target"], track.loc[track["repicked"], "lam_nm"]))
+    seam_nm = np.rint(1000 * seams["lam_um"].to_numpy()).astype(int)
+    dropped = np.array([(t, l) in rep for t, l in zip(seams["target"], seam_nm)], dtype=bool)
+    dropped |= seams["dneff"].abs().to_numpy() > SEAM_DNEFF_MAX
+    seams["dropped"] = dropped
+    seams.loc[dropped, ["dneff", "dng"]] = 0.0
+    return seams
+
+
+def read_tracks(fpath_tracks, target="TE00", stitch=True, repick=False):
     """
     Tracked mode branch `target` (TE00, TM00, TE10, ...; None = all) of one geometry (its <name>_tracks.csv), sorted by
     wavelength. A row exists only where that mode is guided, so the branch ends at its cutoff.
     stitch: make n_eff and n_g continuous across the solver's chunk seams (stitch_chunks).
-    Columns: target, lam_um, lam_nm, chunk, mode, neff, ng, te_frac, edge_frac, flags (+ neff_offset, ng_offset).
+    repick: replace the solver's picks of laterally extended (slab) modes by the rib mode from <name>_modes.csv
+    (repick_tracks, for partially etched ribs; TE00 only, REPICK_TARGETS), and stitch only across the seams still valid
+    (seams_for_repicked).
+    Columns: target, lam_um, lam_nm, chunk, mode, neff, ng, te_frac, edge_frac, flags (+ neff_offset, ng_offset;
+    + solver_mode, repicked with repick).
     """
     df = pd.read_csv(fpath_tracks)
     if target is not None:
         df = df[df["target"] == target]
     df.insert(2, "lam_nm", np.rint(1000 * df["lam_um"]).astype(int))
     df = df.sort_values(["target", "lam_nm"])
+    if repick:
+        df = repick_tracks(df, read_modes(fpath_tracks[:-len("_tracks.csv")] + "_modes.csv"))
     if stitch:
-        df = stitch_chunks(df, read_seams(fpath_tracks))
+        seams = read_seams(fpath_tracks)
+        df = stitch_chunks(df, seams_for_repicked(seams, df) if repick else seams)
     return df.sort_values(["target", "lam_nm"]).reset_index(drop=True)
 
 
