@@ -32,7 +32,7 @@ bash chunked_sweep/supercloud/submit_geometry_sweep.sh my_geoms.csv   # many geo
 | `results_io.py` | writes the per-geometry result files and **reads them** (`load_modes`, `load_tracks`, `load_field`, `list_geometries`, `load_all_tracks`) |
 | `collect_run.py` | run-level tables over all geometries of a run (`run_summary.csv`, `all_tracks.csv`) |
 | `make_geometries.py` | writes a geometry list (CSV) from lists of widths, thicknesses, ... |
-| `geometries_example.csv` | the CSV format (incl. the optional `t_undercut` column: the rib type; `conformal_clad`, `t_gap` (slot pairs) and `suspended` are also optional, §4.4) |
+| `geometries_example.csv` | the CSV format (incl. the optional `t_undercut` column: the rib type; `conformal_clad`, `t_gap` (slot pairs), `suspended` and `temp_c` (temperature) are also optional, §4.4) |
 | `analyze_results.py` | notebook-style (#%%) plotting examples |
 | `supercloud/setup_env.sh` | one-time environment setup on a login node |
 | `supercloud/submit_single_geometry.sh` | submit one geometry (also `--test`, `--dry-run`, `--resume`) |
@@ -350,6 +350,11 @@ The substrate is the `SUSPENDED` setting: `0` = the rib sits on the SiO2 substra
 `ETCH_DEPTH=T_LN` is a free-standing ridge). It combines with nothing (`T_CLAD=0`, `T_UNDERCUT=0`,
 `CONFORMAL_CLAD=0`, `SLOT=0`); the check stops the script otherwise. Its name ends in `_suspended`.
 
+The temperature is the `TEMP_C` setting [°C] (default `20`, the reference temperature of the Matsuda
+MgO:LN and Malitson SiO2 models): every material of the solve and of the guidance cutoff is evaluated
+at it. It combines with all of the settings above. A temperature other than 20 adds `_T<°C>C` to the
+end of the name (`..._clad1350nmSiO2_T80C`); 20 gives the name (and the run) of before.
+
 It creates `outputs/<RUN_NAME>_<date-time>/` with `geometries.csv` (one row), `run_info.txt` (git
 commits, settings, job id), `logs/`, a **copy of this repo's code** in `code/` (so editing
 `sweep_config.py` or pulling while the job waits in the queue cannot change the run; a resume uses the
@@ -404,6 +409,13 @@ refused by the CSV reader, and `make_geometries.py` skips such combinations with
 Names end in `_suspended`. The guidance cutoff is air (1.0), raised for a partial etch to the modes of
 the air | LN slab | air membrane beside the ridge. Run tables get a `suspended` column; a sweep that
 mixes suspended and substrate ribs needs `"suspended"` in `build_geometry_table`'s `index`.
+
+The temperature is the CSV's optional `temp_c` column [°C] (empty / missing = 20, the models'
+reference temperature; every material is evaluated at it). In `make_geometries.py`: the `TEMP_C` list,
+e.g. `[20.0, 60.0, 100.0]`; it combines with every other list, and the column is written only when a
+row is not at 20 °C. Names of rows not at 20 °C end in `_T<°C>C` (`..._cladair_suspended_T80C`).
+Run tables get a `temp_c` column; index a temperature sweep by it in `build_geometry_table`, e.g.
+`index=("t_LN_nm", "W_wg_nm", "temp_c")`.
 
 `make_geometries.py`'s `CHECK_GEOMS = True` (the default) builds every geometry of the list before
 writing the CSV, the way the jobs will short of the smoothing and the solve: its `tfln_rib` class with

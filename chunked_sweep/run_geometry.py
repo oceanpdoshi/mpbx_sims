@@ -13,6 +13,9 @@ one set of result files per geometry.
     python run_geometry.py --out OUT --geom '{"etch_depth": 0.2, "w_top": 1.0, "sidewall_deg": 70, "t_clad": 0, "suspended": true}'
                                     a suspended rib: air above and below the LN, no substrate (t_clad = 0;
                                     combines with nothing else)
+    python run_geometry.py --out OUT --geom '{"w_top": 1.6, "t_clad": 0, "temp_c": 80}'
+                                    any of the above at 80 °C (temp_c: every material's temperature;
+                                    default 20 °C)
     python run_geometry.py --out OUT --geom-csv geometries.csv --row 3          one row (0-based)
     python run_geometry.py --out OUT --geom-csv geometries.csv --task 2 --n-tasks 10
                                     rows 2, 12, 22, ... (one task of a multi-geometry sweep)
@@ -102,6 +105,12 @@ GAP_KEY = "t_gap"
 # needs t_clad = 0 and t_undercut, conformal_clad and t_gap unset. A plan's geometry holds the key only
 # for a suspended rib, so the other plans (and the runs they resume) are unchanged.
 SUSPENDED_KEY = "suspended"
+# Optional geometry key / CSV column, the TEMPERATURE [°C] of every material (tfln_rib RibGeometry.temp_c):
+# missing, empty or NaN -> TEMP_DEFAULT_C. Combines with everything. A plan's geometry holds it only when it
+# is not TEMP_DEFAULT_C (the name then ends in _T<temp>C), so the other plans (and the runs they resume) are
+# unchanged.
+TEMP_KEY = "temp_c"
+TEMP_DEFAULT_C = 20.0    # °C; = tfln_rib.T_DEFAULT_C (the Matsuda LN / Malitson SiO2 reference temperature)
 GAP_TOL = 1e-6           # µm; = tfln_rib._GAP_TOL (ridges closer than this count as touching)
 GAP_REFS = ("center", "top", "base")     # what a requested slot gap measures (t_gap_from_gap)
 SLOT_MIN_PX = 4          # the plan warns when a slot is narrower than this many pixels (dx) at its widest
@@ -177,6 +186,29 @@ def _suspended_requested(v):
     return _toggle_requested(v, SUSPENDED_KEY)
 
 
+def requested_temp_c(v):
+    """The temperature [°C, rounded to 1e-6] a temp_c value asks for: missing / empty / NaN ->
+    TEMP_DEFAULT_C. Refuses a value that is not a finite number above absolute zero."""
+    if v is None or (isinstance(v, str) and not v.strip()):
+        return TEMP_DEFAULT_C
+    try:
+        t = float(v)
+    except (TypeError, ValueError):
+        raise SystemExit(f"{TEMP_KEY} = {v!r} is not a number (°C)") from None
+    if t != t:                                   # NaN (an empty pandas cell): the default
+        return TEMP_DEFAULT_C
+    if not (math.isfinite(t) and t > -273.15):
+        raise SystemExit(f"{TEMP_KEY} = {v!r}: expected a finite temperature in °C (> -273.15)")
+    return round(t, 6)
+
+
+def _set_temp(g, v):
+    """Store the temp_c value ``v`` in the plan geometry dict ``g`` (in place) unless it is the default."""
+    t = requested_temp_c(v)
+    if t != TEMP_DEFAULT_C:
+        g[TEMP_KEY] = t
+
+
 def _length_set(v):
     """True if a length cell / value (t_undercut, t_gap) is set: not None / '' / NaN / 0. A value
     that is not a number also counts (the caller refuses it)."""
@@ -223,14 +255,16 @@ def _fmt_nm(x):
 def geometry_name(g):
     """Folder / file name of a plan geometry dict, e.g. tLN400_etch400_w1800_sw73_cladSiO2; an
     undercut rib adds _undercut<nm>, a conformal coat _conformal, a suspended rib _suspended, a
-    slot pair _tgap<nm> after the width (t_gap: center to center)."""
+    slot pair _tgap<nm> after the width (t_gap: center to center), a temperature other than
+    TEMP_DEFAULT_C _T<°C>C at the end."""
     clad = "SiO2" if math.isinf(g["t_clad"]) else ("air" if g["t_clad"] == 0 else f"{_fmt_nm(g['t_clad'])}nmSiO2")
     uc = g.get(UNDERCUT_KEY) or 0
     gap = g.get(GAP_KEY) or 0
     return (f"tLN{_fmt_nm(g['t_ln'])}_etch{_fmt_nm(g['etch_depth'])}_w{_fmt_nm(g['w_top'])}"
             + (f"_tgap{_fmt_nm(gap)}" if gap else "")
             + f"_sw{g['sidewall_deg']:g}_clad{clad}" + (f"_undercut{_fmt_nm(uc)}" if uc else "")
-            + ("_conformal" if g.get(CONFORMAL_KEY) else "") + ("_suspended" if g.get(SUSPENDED_KEY) else ""))
+            + ("_conformal" if g.get(CONFORMAL_KEY) else "") + ("_suspended" if g.get(SUSPENDED_KEY) else "")
+            + (f"_T{g[TEMP_KEY]:g}C" if g.get(TEMP_KEY, TEMP_DEFAULT_C) != TEMP_DEFAULT_C else ""))
 
 
 def plan_geometry(params):
@@ -240,6 +274,7 @@ def plan_geometry(params):
     suspended rib, which combines with none of the others. ``params``: e.g. a geometry's
     ``as_dict()``."""
     g = {k: params[k] for k in GEOM_KEYS}
+    _set_temp(g, params.get(TEMP_KEY))           # temp_c: only when not TEMP_DEFAULT_C
     if _suspended_requested(params.get(SUSPENDED_KEY)):
         err = _suspended_conflicts(g["t_clad"], params.get(UNDERCUT_KEY), params.get(CONFORMAL_KEY),
                                    params.get(GAP_KEY))
@@ -262,7 +297,14 @@ def plan_geometry(params):
 
 def geometry_kind(g):
     """'rib', 'undercut rib (...)', 'conformal-clad rib (...)' or 'suspended rib (...)' for a plan
-    geometry dict, prefixed by 'slot pair (...) of ' for a pair (log lines, submit scripts)."""
+    geometry dict, prefixed by 'slot pair (...) of ' for a pair, followed by ' at <T> °C' for a
+    temperature other than TEMP_DEFAULT_C (log lines, submit scripts)."""
+    t = g.get(TEMP_KEY, TEMP_DEFAULT_C)
+    return _shape_kind(g) + (f" at {t:g} °C" if t != TEMP_DEFAULT_C else "")
+
+
+def _shape_kind(g):
+    """``geometry_kind`` without the temperature."""
     uc = g.get(UNDERCUT_KEY) or 0
     if g.get(SUSPENDED_KEY):
         return "suspended rib (air above and below the LN, no substrate)"
@@ -282,15 +324,18 @@ def geometry_kind(g):
 
 def kind_counts(geoms):
     """'N geometries (a regular rib, b undercut rib, c conformal-clad rib, e suspended rib; d of
-    them slot pairs)' for a list of plan geometry dicts (submit scripts, make_geometries.py)."""
+    them slot pairs; at T1, T2 °C)' for a list of plan geometry dicts (submit scripts,
+    make_geometries.py); the temperatures only when one is not TEMP_DEFAULT_C."""
     kinds = [geometry_kind(g) for g in geoms]
     n_uc = sum("undercut rib" in k for k in kinds)
     n_cc = sum("conformal-clad rib" in k for k in kinds)
     n_su = sum(k.startswith("suspended rib") for k in kinds)
     n_sl = sum(k.startswith("slot pair") for k in kinds)
+    temps = sorted({g.get(TEMP_KEY, TEMP_DEFAULT_C) for g in geoms}) or [TEMP_DEFAULT_C]
     return (f"{len(geoms)} geometries ({len(geoms) - n_uc - n_cc - n_su} regular rib, {n_uc} undercut rib"
             + (f", {n_cc} conformal-clad rib" if n_cc else "") + (f", {n_su} suspended rib" if n_su else "")
-            + (f"; {n_sl} of them slot pairs" if n_sl else "") + ")")
+            + (f"; {n_sl} of them slot pairs" if n_sl else "")
+            + (f"; at {', '.join(f'{t:g}' for t in temps)} °C" if temps != [TEMP_DEFAULT_C] else "") + ")")
 
 
 def _undercut_row(g, uc_cell):
@@ -350,7 +395,8 @@ def read_geometry_csv(path):
     false = planar cladding; 1 / true = conformal coat t_clad thick, see CONFORMAL_KEY), optional
     't_gap' [µm] (empty or 0 = one ridge; > 0 = slot pair, center to center, see GAP_KEY), optional
     'suspended' (empty / 0 / false = on the SiO2 substrate; 1 / true = suspended rib, air above and
-    below, which needs t_clad = 0 and the three columns before it unset, see SUSPENDED_KEY). Blank
+    below, which needs t_clad = 0 and the three columns before it unset, see SUSPENDED_KEY), optional
+    'temp_c' [°C] (empty = TEMP_DEFAULT_C; every material's temperature, see TEMP_KEY). Blank
     lines and lines starting with # are ignored."""
     try:
         with open(path, newline="", encoding="utf-8-sig") as f:          # utf-8-sig: also a BOM from Excel
@@ -371,6 +417,7 @@ def read_geometry_csv(path):
         g = {k: float(r[k]) for k in GEOM_KEYS}
         try:                                     # the boolean toggles (an unreadable cell: refused with the row)
             suspended, conformal = _suspended_requested(r.get(SUSPENDED_KEY)), _conformal_requested(r.get(CONFORMAL_KEY))
+            _set_temp(g, r.get(TEMP_KEY))        # temp_c: only when not TEMP_DEFAULT_C
         except SystemExit as ex:
             raise SystemExit(f"{path}, data row {i}: {ex}") from None
         if suspended:                            # combines with nothing: checked on the raw cells
@@ -926,7 +973,8 @@ def main():
                     "t_undercut > 0 makes it an undercut rib (RibGeometryUndercut), conformal_clad true a "
                     "conformal SiO2 coat t_clad thick (RibGeometryConformalClad), t_gap > 0 a slot pair of "
                     "such ridges t_gap apart center to center (RibGeometrySlot*), suspended true a suspended "
-                    "rib with air above and below (RibGeometrySuspended; t_clad 0, nothing else)")
+                    "rib with air above and below (RibGeometrySuspended; t_clad 0, nothing else); temp_c "
+                    "the temperature of every material [°C] (default 20; combines with everything)")
     ap.add_argument("--name", default=None, help="name of the --geom geometry (default: built from its parameters)")
     ap.add_argument("--geom-csv", default=None, help="CSV geometry list (see geometries_example.csv)")
     ap.add_argument("--row", type=int, default=None, help="0-based row of --geom-csv")

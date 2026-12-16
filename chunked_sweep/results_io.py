@@ -581,6 +581,9 @@ def list_geometries(run_dir):
     if "suspended" in df:                      # a run with suspended ribs: False = on the substrate, after t_clad
         su = df.pop("suspended").fillna(False).astype(bool)
         df.insert(list(df.columns).index("t_clad") + 1, "suspended", su)
+    if "temp_c" in df:                         # a run with a temperature other than 20 °C: the rest are at 20
+        tc = df.pop("temp_c").fillna(20.0)     # (= run_geometry.TEMP_DEFAULT_C), column after t_clad
+        df.insert(list(df.columns).index("t_clad") + 1, "temp_c", tc)
     if "t_gap" in df:                          # a run with slot pairs: 0 = one ridge, column after w_top
         gap = df.pop("t_gap").fillna(0.0)
         df.insert(list(df.columns).index("w_top") + 1, "t_gap", gap)
@@ -593,9 +596,9 @@ def load_all_tracks(run_dir, targets=None):
     parts = []
     for _, g in list_geometries(run_dir).iterrows():
         t = load_tracks(g["folder"], targets=targets)
-        for k in ("name", "t_ln", "etch_depth", "w_top", "t_gap", "sidewall_deg", "t_clad", "conformal_clad",
+        for k in ("name", "t_ln", "etch_depth", "w_top", "t_gap", "sidewall_deg", "t_clad", "temp_c", "conformal_clad",
                   "suspended", "t_undercut", "complete"):
-            if k in g:                         # t_gap / t_undercut / conformal_clad / suspended: only in runs with such ribs
+            if k in g:                         # t_gap / temp_c / t_undercut / conformal_clad / suspended: only in runs with such ribs
                 t[k] = g[k]
         parts.append(t)
     return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()

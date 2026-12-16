@@ -132,17 +132,21 @@ LN_XCUT = rotate(MgO_LiNbO3_matsuda, R_XCUT, name="MgO_LiNbO3_matsuda_xcut")
 MATS = [LN_XCUT, SiO2, Vacuum]          # material columns used by every geometry below
 I_LN, I_SIO2, I_AIR = 0, 1, 2
 LAM_RANGE = (0.4, 2.0)                  # Matsuda 2015 Sellmeier validity (MgO_LiNbO3_matsuda.lam_range)
+# Default temperature [°C] of every geometry (RibGeometry.temp_c): the reference temperature of
+# both models (MgO_LiNbO3_matsuda.default_T = SiO2.default_T = 20), so the default solves are
+# the ones of before. A geometry's temp_c is passed to every material evaluation (all of MATS).
+T_DEFAULT_C = 20.0
 
 
-def ln_indices(lam):
-    """(n_e, n_o) of the Matsuda MgO:LN model at wavelength ``lam`` [µm] (20 °C)."""
-    eps = np.asarray(eps_dispersion(LN_XCUT, 1.0 / lam)[0])
+def ln_indices(lam, temp_c=T_DEFAULT_C):
+    """(n_e, n_o) of the Matsuda MgO:LN model at wavelength ``lam`` [µm] and ``temp_c`` [°C]."""
+    eps = np.asarray(eps_dispersion(LN_XCUT, 1.0 / lam, temp_c)[0])
     return float(np.sqrt(eps[0, 0])), float(np.sqrt(eps[1, 1]))
 
 
-def sio2_index(lam):
-    """n of the Malitson SiO2 model at ``lam`` [µm]."""
-    return float(np.sqrt(np.asarray(eps_dispersion(SiO2, 1.0 / lam)[0])[0, 0]))
+def sio2_index(lam, temp_c=T_DEFAULT_C):
+    """n of the Malitson SiO2 model at ``lam`` [µm] and ``temp_c`` [°C]."""
+    return float(np.sqrt(np.asarray(eps_dispersion(SiO2, 1.0 / lam, temp_c)[0])[0, 0]))
 
 
 def layered_slab_neff(n_layers, t_layers, n_below, n_above, omega, pol="TE", n_scan=4000):
@@ -257,6 +261,8 @@ class RibGeometry:
                    above the ridge top; inf -> SiO2 everywhere above (fully clad, as in
                    the Tidy3D notebook).
     y_bot        : y of the LN/substrate interface [µm]. None centers the LN film on y = 0.
+    temp_c       : temperature [°C] of every material (LN, SiO2) in the solve and the cutoff
+                   indices; default T_DEFAULT_C = 20 (the models' reference temperature).
     """
     t_ln: float = 0.400
     etch_depth: float = 0.400
@@ -264,6 +270,7 @@ class RibGeometry:
     sidewall_deg: float = 73.0
     t_clad: float = math.inf
     y_bot: float | None = None
+    temp_c: float = T_DEFAULT_C
 
     def __post_init__(self):
         if not self.t_ln > 0:
@@ -276,6 +283,8 @@ class RibGeometry:
             raise ValueError(f"w_top must be > 0, got {self.w_top}")
         if not self.t_clad >= 0:
             raise ValueError(f"t_clad must be >= 0 (0 = air, inf = fully clad), got {self.t_clad}")
+        if not (math.isfinite(self.temp_c) and self.temp_c > -273.15):
+            raise ValueError(f"temp_c must be a finite temperature in °C (> -273.15), got {self.temp_c}")
 
     # ---- derived heights / widths ---------------------------------------------------
     @property
@@ -344,7 +353,12 @@ class RibGeometry:
         return (f"LN film t_ln = {self.t_ln:.3f} µm, etch depth = {self.etch_depth:.3f} µm "
                 f"(slab {self.t_slab:.3f} µm), w_top = {self.w_top:.3f} µm, "
                 f"w_base = {self.w_base:.3f} µm, sidewall = {self.sidewall_deg:.1f}° from horizontal; "
-                f"cladding: {self._clad_text()}; LN/SiO2 interface at y = {self.y0:+.3f} µm")
+                f"cladding: {self._clad_text()}; LN/SiO2 interface at y = {self.y0:+.3f} µm"
+                + self._temp_text())
+
+    def _temp_text(self):
+        """The temperature part of ``describe()``."""
+        return f"; materials at {self.temp_c:g} °C"
 
     # ---- mpbx shapes ----------------------------------------------------------------
     def shapes(self, far=200.0):
@@ -428,11 +442,11 @@ class RibGeometry:
         """Guidance cutoff n_eff at ``lam``: a ridge mode is guided if n_eff is above the
         cladding/substrate indices AND, for a partial etch, above the slab-mode indices.
         (An unetched film has no ridge, so only the cladding/substrate cutoff applies.)"""
-        n_sub = sio2_index(lam)
+        n_sub = sio2_index(lam, self.temp_c)
         n_top = n_sub if (self.fully_clad or self.t_clad > 0) else 1.0
         n_cut = max(n_sub, n_top)
         if self.t_slab > 0 and self.etch_depth > 0:
-            n_e, n_o = ln_indices(lam)
+            n_e, n_o = ln_indices(lam, self.temp_c)
             om = 1.0 / lam
             n_cut = max(n_cut,
                         float(slab_neff(n_e, n_sub, n_top, self.t_slab, om, pol="TE")),
@@ -504,7 +518,8 @@ class RibGeometryUndercut(RibGeometry):
                 f"w_base = {self.w_base:.3f} µm, sidewall = {self.sidewall_deg:.1f}° from horizontal; "
                 f"SiO2 etched t_undercut = {self.t_undercut:.3f} µm below the LN at the same angle "
                 f"(pedestal {self.w_base:.3f} -> {self.w_pedestal:.3f} µm wide); cladding: none (air); "
-                f"LN/SiO2 interface at y = {self.y0:+.3f} µm, substrate top at y = {self.y_sub:+.3f} µm")
+                f"LN/SiO2 interface at y = {self.y0:+.3f} µm, substrate top at y = {self.y_sub:+.3f} µm"
+                + self._temp_text())
 
     # ---- mpbx shapes ----------------------------------------------------------------
     def shapes(self, far=200.0):
@@ -683,8 +698,8 @@ class RibGeometryConformalClad(RibGeometry):
         is just SiO2) or no shell: RibGeometry's cutoff."""
         if not (self.has_shell and self.t_slab > 0):
             return super().cutoff_index(lam)
-        n_sub = sio2_index(lam)
-        n_e, n_o = ln_indices(lam)
+        n_sub = sio2_index(lam, self.temp_c)
+        n_e, n_o = ln_indices(lam, self.temp_c)
         om = 1.0 / lam
         stack = dict(t_layers=[self.t_slab, self.t_clad], n_below=n_sub, n_above=1.0, omega=om)
         return max(n_sub,
@@ -728,7 +743,7 @@ class RibGeometrySuspended(RibGeometry):
         return (f"SUSPENDED rib: LN film t_ln = {self.t_ln:.3f} µm, etch depth = {self.etch_depth:.3f} µm "
                 f"(slab {self.t_slab:.3f} µm), w_top = {self.w_top:.3f} µm, w_base = {self.w_base:.3f} µm, "
                 f"sidewall = {self.sidewall_deg:.1f}° from horizontal; cladding: {self._clad_text()}; "
-                f"LN bottom (LN / air) at y = {self.y0:+.3f} µm")
+                f"LN bottom (LN / air) at y = {self.y0:+.3f} µm" + self._temp_text())
 
     # ---- mpbx shapes ----------------------------------------------------------------
     def shapes(self, far=200.0):
@@ -762,7 +777,7 @@ class RibGeometrySuspended(RibGeometry):
         unetched membrane has no ridge, so only the air cutoff applies, as in RibGeometry)."""
         n_cut = 1.0
         if self.t_slab > 0 and self.etch_depth > 0:
-            n_e, n_o = ln_indices(lam)
+            n_e, n_o = ln_indices(lam, self.temp_c)
             om = 1.0 / lam
             n_cut = max(n_cut,
                         float(slab_neff(n_e, 1.0, 1.0, self.t_slab, om, pol="TE")),
@@ -1442,7 +1457,7 @@ class RibDielectric:
         if not lo - 1e-9 <= lam <= hi + 1e-9:
             warnings.warn(f"λ = {lam} µm is outside the Matsuda model range {LAM_RANGE} µm (extrapolating)")
         om = 1.0 / lam
-        mv = np.asarray(mat_vals(MATS, om))
+        mv = np.asarray(mat_vals(MATS, om, self.geom.temp_c))      # every material at the geometry's T
         sm = apply_plan(self.plan, mv)                       # (3,3,3,Nx,Ny): [.., 0]=ε, 1=∂ε/∂ω, 2=∂²ε/∂ω²
         if self._mirror_col is not None:                     # slot pair, even Nx: see __init__
             sm = np.array(sm)
@@ -1495,8 +1510,8 @@ def plot_index_map(geom: RibGeometry, grid, lam=1.55, diel: RibDielectric | None
     n_yy = np.sqrt(d["eps"][1, 1])
     xs, ys = grid_coords(grid)
     xe, ye = _pixel_edges(grid)
-    n_e, n_o = ln_indices(lam)
-    vmin, vmax = 1.0 if not geom.fully_clad else sio2_index(lam) - 0.05, n_o + 0.02
+    n_e, n_o = ln_indices(lam, geom.temp_c)
+    vmin, vmax = 1.0 if not geom.fully_clad else sio2_index(lam, geom.temp_c) - 0.05, n_o + 0.02
 
     fig = plt.figure(figsize=(12, 10.5), layout="constrained")
     gs = fig.add_gridspec(2, 2)

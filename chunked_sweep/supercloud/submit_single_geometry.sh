@@ -31,12 +31,15 @@ SLOT_GAP_REF=base       # base = edge to edge between the ridge bases; top = bet
 SUSPENDED=0             # SUBSTRATE: 0 = the rib sits on the SiO2 substrate. 1 = a SUSPENDED rib: air above and below
                         # the LN, no substrate (ETCH_DEPTH=T_LN: a free-standing ridge). Combines with nothing: needs
                         # T_CLAD=0, T_UNDERCUT=0, CONFORMAL_CLAD=0, SLOT=0 (checked before anything is submitted)
+TEMP_C=20               # TEMPERATURE [°C] of every material (Matsuda MgO:LN, Malitson SiO2); 20 = the models'
+                        # reference. Combines with everything above
 GEOM_NAME=""            # empty = built from the parameters (tLN400_etch400_w1800_sw73_cladSiO2; an undercut
                         # rib gets _undercut<nm>, e.g. tLN400_etch400_w1000_sw70_cladair_undercut1000; a
                         # conformal coat gets _conformal, e.g. tLN600_etch400_w1200_sw70_clad200nmSiO2_conformal;
                         # a slot pair gets _tgap<nm> after the width (center to center), e.g.
                         # tLN400_etch200_w400_tgap745.59_sw70_clad400nmSiO2; a suspended rib gets _suspended,
-                        # e.g. tLN400_etch200_w1000_sw70_cladair_suspended)
+                        # e.g. tLN400_etch200_w1000_sw70_cladair_suspended; a TEMP_C other than 20 adds
+                        # _T<°C>C at the end, e.g. tLN400_etch400_w1600_sw73_clad1350nmSiO2_T80C)
 FIELDS=all              # all | none   (E fields: ~3 GB per geometry, README §5)
 CPUS=48                 # cores for this task (48 = one full node)
 CORES_PER_WORKER=1      # cores per mode-solver process (README §3; check with submit_benchmark.sh)
@@ -89,9 +92,10 @@ else
         echo "# geometry of this run (µm, degrees; t_undercut: 0 = regular rib, > 0 = undercut rib;"
         echo "# conformal_clad: 0 = planar t_clad, 1 = conformal SiO2 coat t_clad thick;"
         echo "# t_gap: 0 = one ridge, > 0 = slot pair this far apart center to center;"
-        echo "# suspended: 0 = on the SiO2 substrate, 1 = air above and below the LN)"
-        echo "name,t_ln,etch_depth,w_top,sidewall_deg,t_clad,t_undercut,conformal_clad,t_gap,suspended"
-        echo "$GEOM_NAME,$T_LN,$ETCH_DEPTH,$W_TOP,$SIDEWALL_DEG,$T_CLAD,$T_UNDERCUT,$CONFORMAL_CLAD,$T_GAP,$SUSPENDED"
+        echo "# suspended: 0 = on the SiO2 substrate, 1 = air above and below the LN;"
+        echo "# temp_c: temperature of every material [°C])"
+        echo "name,t_ln,etch_depth,w_top,sidewall_deg,t_clad,t_undercut,conformal_clad,t_gap,suspended,temp_c"
+        echo "$GEOM_NAME,$T_LN,$ETCH_DEPTH,$W_TOP,$SIDEWALL_DEG,$T_CLAD,$T_UNDERCUT,$CONFORMAL_CLAD,$T_GAP,$SUSPENDED,$TEMP_C"
     } > "$GEOM_CSV"
     check_geometry_csv "$GEOM_CSV" || exit 1
     if [ "$MODE" = dry ]; then

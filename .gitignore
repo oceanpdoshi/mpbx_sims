@@ -7,6 +7,7 @@ local_mode_solve/airclad_sim_results/
 local_mode_solve/undercut_sim_results/
 local_mode_solve/conformal_clad_sim_results/
 local_mode_solve/petch_airclad_sim_results/
+local_mode_solve/suspended_sim_results/
 local_mode_solve/eta_calc_results/
 local_mode_solve/sfg_tuning_results/
 local_mode_solve/dfg_tuning_results/

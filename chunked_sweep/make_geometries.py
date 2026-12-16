@@ -23,6 +23,9 @@ SUSPENDED picks ribs on the SiO2 substrate and / or SUSPENDED ribs: the same rid
 allowed) with air above and below, no substrate (tfln_rib.RibGeometrySuspended; CSV column suspended).
 A suspended rib combines with nothing: only T_CLAD = 0, no undercut, no conformal coat and no slot pair;
 other suspended combinations are skipped, with a count printed.
+TEMP_C sets the temperature [°C] of every material (Matsuda MgO:LN, Malitson SiO2) and combines with
+everything: each temperature is its own row (CSV column temp_c, written only if some row is not at 20 °C;
+the folder name then ends in _T<temp>C). The default [20.0] gives the CSV and names of before.
 CHECK_GEOMS builds every geometry the way the jobs will (no solve) before the CSV is written, so a
 geometry that cannot be built stops here instead of in a cluster job.
 """
@@ -63,6 +66,8 @@ SUSPENDED = [True]                     # SUBSTRATE: False = the rib sits on the 
                                         # a SLOT True is no pair, so those give plain suspended rows, with a note).
                                         # [False, True] = both; a bare True works too. e.g. suspended sweep:
                                         # SUSPENDED = True; T_CLAD = [0.0]
+TEMP_C = [20.0]                         # TEMPERATURE [°C] of every material; 20 = the models' reference.
+                                        # e.g. temperature sweep: TEMP_C = [20.0, 60.0, 100.0]
 
 CHECK_GEOMS = True                      # before writing the CSV, build every geometry as the jobs will: its
                                         # tfln_rib class (with all of its parameter checks), its mpbx shapes,
@@ -141,9 +146,12 @@ def main():
     suspended = [RG._toggle_requested(s, "SUSPENDED") for s in _as_list(SUSPENDED)]   # (a string 'False' is False)
     if not suspended:
         raise SystemExit("SUSPENDED is empty: [False] = on the SiO2 substrate, [True] = suspended, [False, True] = both")
-    for t, ef, w, sw, tc, uc, cf, (slot, gap), su in itertools.product(T_LN, ETCH_FRACTION, W_TOP, SIDEWALL_DEG,
-                                                                        T_CLAD, T_UNDERCUT, CONFORMAL, slot_choices(),
-                                                                        sorted(set(suspended))):
+    temps = [RG.requested_temp_c(v) for v in _as_list(TEMP_C)]
+    if not temps:
+        raise SystemExit("TEMP_C is empty: e.g. [20.0] (the default temperature, °C)")
+    for t, ef, w, sw, tc, uc, cf, (slot, gap), su, temp in itertools.product(
+            T_LN, ETCH_FRACTION, W_TOP, SIDEWALL_DEG, T_CLAD, T_UNDERCUT, CONFORMAL, slot_choices(),
+            sorted(set(suspended)), temps):
         # round to 1 pm / 1e-6 deg: lists built by repeated addition carry float noise
         # (0.40800000000000003), and an unrounded t_ln next to a rounded etch leaves a
         # ~1e-17 µm "slab" that the geometry treats as a real layer
@@ -184,7 +192,7 @@ def main():
                 print(f"note: {name} = {th:.4f} µm is not a multiple of dy = {1e3 * dy:.3f} nm "
                       f"(t_ln={t}, etch fraction={ef})")
         row = dict(name="", t_ln=t, etch_depth=etch, w_top=w, sidewall_deg=sw, t_clad=tc, t_undercut=uc,
-                   conformal_clad=int(cf), t_gap=t_gap, suspended=int(su))
+                   conformal_clad=int(cf), t_gap=t_gap, suspended=int(su), temp_c=temp)
         if row not in rows:                       # (a demoted conformal row can repeat a planar one)
             rows.append(row)
     if skipped:
@@ -212,7 +220,8 @@ def main():
     n_cc = sum(r["conformal_clad"] for r in rows)
     n_sl = sum(r["t_gap"] > 0 for r in rows)
     n_su = sum(r["suspended"] for r in rows)
-    for key, n in (("conformal_clad", n_cc), ("t_gap", n_sl), ("suspended", n_su)):
+    n_tc = sum(r["temp_c"] != RG.TEMP_DEFAULT_C for r in rows)
+    for key, n in (("conformal_clad", n_cc), ("t_gap", n_sl), ("suspended", n_su), ("temp_c", n_tc)):
         if not n:                                 # no such row: the CSV format of before
             for r in rows:
                 del r[key]
@@ -226,7 +235,9 @@ def main():
                     + (f"; t_gap 0 = one ridge, > 0 = slot pair this far apart center to center (made from "
                        f"SLOT_GAP {SLOT_GAP_REF} gaps)" if n_sl else "")
                     + ("; suspended 1 = air above and below the LN (no substrate), 0 = on the SiO2 substrate"
-                       if n_su else "") + "\n")
+                       if n_su else "")
+                    + (f"; temp_c = temperature of every material [°C] (default {RG.TEMP_DEFAULT_C:g})" if n_tc else "")
+                    + "\n")
             w = csv.DictWriter(f, fieldnames=list(rows[0]))
             w.writeheader()
             w.writerows(rows)

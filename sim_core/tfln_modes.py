@@ -538,14 +538,14 @@ def solve_wavelength(diel: RibDielectric, lam, settings=SolverSettings(), warm=N
             Es.append(E.astype(settings.field_dtype))
 
     data = {k: np.asarray(v)[None, :] for k, v in rec.items()}
-    n_e, n_o = ln_indices(lam)
-    per_lam = dict(n_cutoff=[n_cut], n_e=[n_e], n_o=[n_o], n_sio2=[sio2_index(lam)],
+    n_e, n_o = ln_indices(lam, geom.temp_c)
+    per_lam = dict(n_cutoff=[n_cut], n_e=[n_e], n_o=[n_o], n_sio2=[sio2_index(lam, geom.temp_c)],
                    solve_time=[time.perf_counter() - t0])
     E_all = np.stack(Es)[None] if settings.store_fields else None
     meta = dict(geometry=geom.as_dict(),
                 grid=dict(Lx=grid.Lx, Ly=grid.Ly, Nx=grid.Nx, Ny=grid.Ny),
                 settings=settings.as_dict(),
-                material=dict(LN="mpbjax.materials.MgO_LiNbO3_matsuda (Matsuda 2015, 20 C)",
+                material=dict(LN=f"mpbjax.materials.MgO_LiNbO3_matsuda (Matsuda 2015, {geom.temp_c:g} C)",
                               rotation_R=R_XCUT.tolist(), rotation_convention="eps_lab = R^T eps_crystal R",
                               substrate_cladding=("none: air above and below (suspended rib)"
                                                   if getattr(geom, "suspended", False)

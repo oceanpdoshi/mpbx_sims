@@ -520,8 +520,8 @@ class GridContext:
             labs.append(("TE" if t >= 0.5 else "TM", count_sign_changes(lx[j]), count_sign_changes(ly[j])))
         t_post = time.perf_counter() - t0
         data = {k: np.asarray(v)[None, :] for k, v in rec.items()}
-        n_e, n_o = R.ln_indices(ld.lam)
-        per_lam = dict(n_cutoff=[ld.n_cut], n_e=[n_e], n_o=[n_o], n_sio2=[R.sio2_index(ld.lam)],
+        n_e, n_o = R.ln_indices(ld.lam, self.geom.temp_c)
+        per_lam = dict(n_cutoff=[ld.n_cut], n_e=[n_e], n_o=[n_o], n_sio2=[R.sio2_index(ld.lam, self.geom.temp_c)],
                        solve_time=[t_solve + t_post])
         settings = M.SolverSettings(nev=nev if self.use_parity else 2 * nev, **self.settings_kw)
         meta = dict(geometry=self.geom.as_dict(),

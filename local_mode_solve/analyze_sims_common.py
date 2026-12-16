@@ -92,10 +92,12 @@ def build_geometry_table(sweep_dirs, index=("t_LN_nm", "W_wg_nm")):
              slot sweep by the gap it held fixed (make_geometries.py's SLOT_GAP_REF): e.g.
              index=("t_LN_nm", "W_wg_nm", "gap_base_nm") for "base" (the default), "gap_top_nm" for "top",
              "t_gap_nm" for "center", or "t_gap_nm" when the sweep mixes single ridges and pairs,
+             temp_c (when any of the sweeps has a temperature other than 20 °C: every material's temperature [°C],
+             a float). A temperature sweep needs "temp_c" in `index`, e.g. index=("t_LN_nm", "W_wg_nm", "temp_c"),
              (A sweep folder without one of these columns holds only the plain kind, and its rows read as such when
              it is mixed with folders that have the column: t_undercut_nm 0, conformal_clad False, suspended False,
-             t_gap_nm 0 with gap_base_nm / gap_top_nm <NA>. t_undercut_nm, conformal_clad, suspended or t_gap_nm in
-             `index` is added with that plain value when no folder has it.)
+             t_gap_nm 0 with gap_base_nm / gap_top_nm <NA>, temp_c 20. t_undercut_nm, conformal_clad, suspended,
+             t_gap_nm or temp_c in `index` is added with that plain value when no folder has it.)
              fpath_tracks (<name>_tracks.csv: tracked TE00 ... TM30 branches vs. lambda),
              fpath_modes  (<name>_modes.csv: every solved mode vs. lambda),
     minus the ones moved into the index. All lengths are rounded to 1 nm (the CSVs give um).
@@ -126,6 +128,8 @@ def build_geometry_table(sweep_dirs, index=("t_LN_nm", "W_wg_nm")):
             cols["conformal_clad"] = summary["conformal_clad"].fillna(0).astype(bool)
         if "suspended" in summary:  # empty / 0 = on the SiO2 substrate
             cols["suspended"] = summary["suspended"].fillna(0).astype(bool)
+        if "temp_c" in summary:  # empty = 20 °C (run_geometry.TEMP_DEFAULT_C)
+            cols["temp_c"] = summary["temp_c"].fillna(20.0).astype(float)
         if "t_gap" in summary:  # empty / 0 = one ridge
             t_gap = summary["t_gap"].fillna(0)
             sw = summary["sidewall_deg"]  # ridge base width as RibGeometry.w_base (vertical walls: w_base = w_top)
@@ -153,6 +157,10 @@ def build_geometry_table(sweep_dirs, index=("t_LN_nm", "W_wg_nm")):
             geoms[col] = filled.astype(bool)
         else:  # whole nm (int) as um_to_nm, after concat made the column float
             geoms[col] = filled if np.isinf(filled).any() else filled.astype(int)
+    if "temp_c" in geoms:  # a float column (°C), so not in the loop above: folders without it are at 20 °C
+        geoms["temp_c"] = geoms["temp_c"].fillna(20.0)
+    elif "temp_c" in index:
+        geoms["temp_c"] = 20.0
 
     missing_cols = [c for c in index if c not in geoms]
     if missing_cols:
@@ -215,8 +223,10 @@ def stitch_chunks(track, seams):
 REPICK_TARGETS = ("TE00",)  # only these branches are re-picked: validated on TE00 (the ridge TE00 is the best-confined
                             # TE00-labelled mode). Not on higher-order or TM branches, where at TE/TM anticrossings the
                             # best-confined same-label mode can be the other hybrid branch (a jump of ~0.03 in TM00)
-REPICK_EDGE_FRAC = 1e-5  # picks with more |E|^2 than this at the window edge are re-checked (the solver's own
-                         # 'field at window edge' flag, chunked_sweep/sweep_config.py EDGE_FLAG)
+REPICK_EDGE_FRAC = 1e-6  # picks with more |E|^2 than this at the window edge are re-checked: 10x below the solver's own
+                         # 'field at window edge' flag (chunked_sweep/sweep_config.py EDGE_FLAG = 1e-5), which missed a
+                         # slab-mode pick at 8.7e-6 (suspended t_LN 500 nm, W 1500 nm, etch 350 nm, 860 nm; ridge mode
+                         # 2.0e-8); the REPICK_EDGE_RATIO test below still decides whether a pick is replaced
 REPICK_EDGE_RATIO = 10   # ... and replaced by a mode with the same label whose edge_frac is at least this many times lower
 SEAM_DNEFF_MAX = 1e-2    # a chunk seam with |dn_eff| above this compared two different modes (seams are ~1e-6-1e-3)
 
