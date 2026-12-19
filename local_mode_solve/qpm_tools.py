@@ -38,7 +38,7 @@ MPBX_SIMS_DIR = os.path.join(ROOT_PREFIX, "MIT Dropbox/Sagar Doshi/MPBX_SIMS/")
 SWEEP_MATSUDA = os.path.join(MPBX_SIMS_DIR, "tLN390-410_etch390-410_w1500-1900_sw70_clad1350nmSiO2_Matsuda_11-19-16-58")  # Matsuda MgO:LN (was tfln_sweep_2026-11-19-16-58)
 # SWEEP_NANOLN  = os.path.join(MPBX_SIMS_DIR, "tLN390-410_etch390-410_w1500-1900_sw70_clad1350nmSiO2_VASE-unproc_11-20-23-55")  # Perturbed Matsuda - NanoLN sample (Die 2_1 VASE) (was tfln_sweep_2026-11-20-23-55)
 # t_LN = 380:2:410nm x W_WG = 1.3:0.05:1.9um superset of the sweep above (was tfln_sweep_2026-11-22-00-31)
-SWEEP_NANOLN  = os.path.join(MPBX_SIMS_DIR, "tLN380-410_etch380-410_w1300-1900_sw70_clad1350nmSiO2_VASE-unproc_11-22-2026")
+SWEEP_NANOLN  = os.path.join(MPBX_SIMS_DIR, "tLN380-410_etch380-410_w1300-1900_sw70_clad1350nmSiO2_VASE-unproc_T20C_11-22-2026")
 
 _GEOM_RE = re.compile(r"tLN(\d+)_etch\d+_w(\d+)_")
 
