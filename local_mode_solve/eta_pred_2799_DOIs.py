@@ -109,11 +109,9 @@ def alpha_dB_per_cm_to_per_m(alpha_dB_cm):
     """
     return np.asarray(alpha_dB_cm) * 100.0 * np.log(10) / 10.0
 
-
 def alpha_per_m_to_dB_per_cm(alpha_per_m):
     """Inverse of alpha_dB_per_cm_to_per_m: power attenuation alpha [1/m] -> [dB/cm]."""
     return np.asarray(alpha_per_m) * 10.0 / (100.0 * np.log(10))
-
 
 # Sellmeier equations for bulk MgO:LN, D. Matsuda et al. Proc. SPIE 9347, 93471S (2015), lambda in um.
 # The MPBX runs use the same model (mpbjax.materials.MgO_LiNbO3_matsuda); checked against the stored n_e below.
