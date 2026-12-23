@@ -120,9 +120,9 @@ L_POL_UM = L_POL_MM * 1e3
 # Widths [nm] to plot for each t_LN [nm]: one figure per width, with one device per etch depth, poled for that
 # geometry's black X (best flat point); red_x=True also adds a dashed device poled for each of its red X's.
 TF_WIDTHS = {
-    400: {"widths": range(300, 2000 + 1, 100), "red_x": False},
-    500: {"widths": range(300, 2000 + 1, 100), "red_x": False},
-    600: {"widths": range(300, 2000 + 1, 100), "red_x": False},
+    400: {"widths": range(300, 2000 + 1, 100), "red_x": True},
+    500: {"widths": range(300, 2000 + 1, 100), "red_x": True},
+    600: {"widths": range(300, 2000 + 1, 100), "red_x": True},
 }
 ISOSBESTIC_PTS = [584.0, 570.0, 548.0, 525.0]  # isosbestic points to mark on the transfer plots [nm]
 

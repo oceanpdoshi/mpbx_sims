@@ -35,7 +35,7 @@ bash chunked_sweep/supercloud/submit_geometry_sweep.sh my_geoms.csv   # many geo
 | `geometries_example.csv` | the CSV format (incl. the optional `t_undercut` column: the rib type; `conformal_clad`, `t_gap` (slot pairs), `suspended` and `temp_c` (temperature) are also optional, §4.4) |
 | `analyze_results.py` | notebook-style (#%%) plotting examples |
 | `supercloud/setup_env.sh` | one-time environment setup on a login node |
-| `supercloud/submit_single_geometry.sh` | submit one geometry (also `--test`, `--dry-run`, `--resume`) |
+| `supercloud/submit_single_geometry.sh` | submit one geometry, on one or several nodes (`NODES`, §4.3; also `--test`, `--dry-run`, `--resume`) |
 | `supercloud/submit_geometry_sweep.sh` | submit a geometry list as a Slurm job array (+ a collect job) |
 | `supercloud/submit_geometry_sweep_triples.sh` | the same with LLsub triples (what SuperCloud recommends for many tasks) |
 | `supercloud/submit_benchmark.sh` | one-time node benchmark to choose cores per worker (§3) |
@@ -363,6 +363,25 @@ task, `-c 48`, `--exclusive=user`, launched through `srun --cpu-bind=cores` so t
 the task's own cores. The solver itself (`../mpbx`, installed in the venv) is **not** copied: its git
 version is stored with every geometry, and a resume after an mpbx update prints a warning.
 
+**Several nodes for one geometry** is the `NODES` setting (default 8). With `NODES` > 1 the script
+submits a job array with one task per node (`job_shard.sbatch`, `run_geometry.py --shard k --n-shards
+NODES`) and a small merge job that starts when every task has ended (`--merge-only --n-shards NODES`).
+The tasks share the geometry's `work/` folder; only the merge job writes the result files, which are
+the same as from one node. `NODES=1` is the single task described above, without a merge job.
+
+* The wavelengths are the pieces (85 with the default chunks, seams counted twice), so more nodes than
+  that are idle, and the speed-up flattens well before: estimated 4–6× one node on 8 nodes and 5–8× on
+  24 (from the 2026-11-18 node benchmark; not measured on real runs). It comes mostly from memory
+  bandwidth: on 8 nodes only ~11 workers share a node. Queue time comes on top.
+* A λ that failed, or a node that timed out or was killed, leaves the geometry `COMPLETE: False` and the
+  merge job with exit status 1. `--resume` (after the array and the merge job have ended) solves what is
+  missing; `NODES` may be different then.
+* With `NODES` > 2 every λ is its own work unit and starts cold, so a few more core-hours are used, and
+  a mode count raised by `NEV_EXTRA` is not carried over to the next λ (it is found again there).
+* `gpu_sweep/compare_runs.py` adds up the times of all job logs: give it `--cpu-hours` for such a run.
+* For many geometries use §4.4: one geometry per node keeps all cores busy. The sweep scripts do not
+  use `NODES` or `job_shard.sbatch`.
+
 ### 4.4 Many geometries
 
 ```bash
@@ -518,6 +537,9 @@ Download a run to your desktop (from the desktop): `rsync -rlughv <user>@txe1-lo
   * all five production chunks at their boundary wavelengths (`results/check_prod/`): grids, memory,
     timing, seams, field files;
   * the parity / FFT-size benchmark, and the cost model against those solves.
+  * `--shard` / `--merge-only` on a tiny grid and with `--test`: same tables as one process, a failed λ, a
+    shard that died, resumes with another number of shards; `submit_single_geometry.sh` with `NODES` > 1
+    through a stand-in `sbatch` (not Slurm).
 * The shell scripts were reviewed and syntax-checked (`bash -n`) but **never run**: nothing was run on
   SuperCloud (`setup_env.sh`, sbatch / srun / LLsub, Linux CPU pinning under Slurm, node throughput).
   Run `--test` first; the benchmark second.
