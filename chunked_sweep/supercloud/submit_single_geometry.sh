@@ -1,12 +1,16 @@
 #!/bin/bash
-# Submit ONE waveguide geometry: one Slurm task on one full xeon-p8 node (48 cores, 192 GB).
+# Submit ONE waveguide geometry on NODES full xeon-p8 nodes (48 cores, 192 GB each). NODES=1: one Slurm
+# task solves everything. NODES > 1: a job array, one task per node, each solving its share of the
+# wavelengths, then a small follow-up job that merges them into the same result files.
 # Run from anywhere on a SuperCloud LOGIN node:
 #
 #   bash chunked_sweep/supercloud/submit_single_geometry.sh              submit (edit the settings below first)
-#   bash chunked_sweep/supercloud/submit_single_geometry.sh --dry-run    print grids, cost, file sizes; submit nothing
-#   bash chunked_sweep/supercloud/submit_single_geometry.sh --test       ~10-min pipeline check on 8 cores (tiny grids)
+#   bash chunked_sweep/supercloud/submit_single_geometry.sh --dry-run    print grids, cost, file sizes, split over nodes; submit nothing
+#   bash chunked_sweep/supercloud/submit_single_geometry.sh --test       ~10-min pipeline check on 8 cores (tiny grids; with
+#                                    NODES > 1: 2 array tasks of 8 cores and the merge job)
 #   bash chunked_sweep/supercloud/submit_single_geometry.sh --resume outputs/<run folder>
-#                                    continue a run that hit its time limit or crashed (same code, same settings)
+#                                    continue a run that hit its time limit or crashed (same code, same settings;
+#                                    NODES may differ: solved wavelengths are kept, the rest is split again)
 #
 # Results: OUT_ROOT/<RUN_NAME>_<date-time>/<geometry name>/  (README §5). Logs: .../logs/.
 
@@ -41,9 +45,12 @@ GEOM_NAME=""            # empty = built from the parameters (tLN400_etch400_w180
                         # e.g. tLN400_etch200_w1000_sw70_cladair_suspended; a TEMP_C other than 20 adds
                         # _T<°C>C at the end, e.g. tLN400_etch400_w1600_sw73_clad1350nmSiO2_T80C)
 FIELDS=all              # all | none   (E fields: ~3 GB per geometry, README §5)
-CPUS=48                 # cores for this task (48 = one full node)
+NODES=8                 # nodes for this geometry (README §4.3; 1 = no array, no merge job). Estimated speed-up over
+                        # one node: ~4-6x on 8, ~5-8x on 24. At most one node per wavelength is of any use (85 λ
+                        # with the default chunks). Many geometries: submit_geometry_sweep.sh uses the nodes better
+CPUS=48                 # cores per node (48 = one full node)
 CORES_PER_WORKER=1      # cores per mode-solver process (README §3; check with submit_benchmark.sh)
-TIME=24:00:00           # time limit (estimate ~2-4 h for the default chunks; max 96:00:00)
+TIME=24:00:00           # time limit per node (estimate ~2-4 h on ONE node for the default chunks; max 96:00:00)
 OUT_ROOT=""             # empty = <repo>/outputs ; e.g. /home/gridsan/groups/<group>/tfln_outputs
 # ======================================================================
 
@@ -65,6 +72,7 @@ if [ -n "$RESUME" ] && [ "$MODE" != submit ]; then
     echo "ERROR: --resume cannot be combined with --dry-run or --test"
     exit 1
 fi
+[[ "$NODES" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: NODES=$NODES (a whole number >= 1)"; exit 1; }
 check_env
 
 TMP_RUN=0
@@ -72,9 +80,13 @@ if [ -n "$RESUME" ]; then
     RUN_DIR="$(cd "$RESUME" && pwd)"
     [ -f "$RUN_DIR/run_args.txt" ] || { echo "ERROR: $RUN_DIR/run_args.txt not found (not a run folder?)"; exit 1; }
     read -r -a ARGS < "$RUN_DIR/run_args.txt"
-    case " ${ARGS[*]} " in *" --test "*) CPUS=8; TIME=01:00:00 ;; esac
+    case " ${ARGS[*]} " in *" --test "*) CPUS=8; TIME=01:00:00; NODES=$(( NODES > 2 ? 2 : NODES )) ;; esac
+    if [ "$NODES" -gt 1 ] && [ ! -f "$RUN_DIR/code/chunked_sweep/supercloud/job_shard.sbatch" ]; then
+        echo "this run's copy of the code is older than the NODES setting: resuming on one node"
+        NODES=1
+    fi
     echo "resuming $RUN_DIR"
-    write_run_info "$RUN_DIR" "resubmitted $(date): $CPUS CPUs, $TIME"
+    write_run_info "$RUN_DIR" "resubmitted $(date): $NODES node(s) x $CPUS CPUs, $TIME"
 else
     T_GAP=0                                                # one ridge
     case "$SLOT" in
@@ -111,10 +123,12 @@ else
         ARGS+=(--test)
         CPUS=8
         TIME=01:00:00
+        NODES=$(( NODES > 2 ? 2 : NODES ))                 # 6 wavelengths: enough to check the split and the merge
     fi
     echo "${ARGS[*]}" > "$RUN_DIR/run_args.txt"            # reused by --resume
 fi
 ARGS+=(--geom-csv "$RUN_DIR/geometries.csv")
+[ "$NODES" -eq 1 ] || ARGS+=(--n-shards "$NODES")         # not in run_args.txt: a resume may use other NODES
 
 if [ "$MODE" = dry ]; then
     HDF5_USE_FILE_LOCKING=FALSE PYTHONNOUSERSITE=1 "$PY" "$RUN_DIR/code/chunked_sweep/run_geometry.py" \
@@ -122,9 +136,25 @@ if [ "$MODE" = dry ]; then
     [ "$TMP_RUN" = 1 ] && rm -rf "$RUN_DIR"                # only the temporary folder made above
     exit 0
 fi
-[ -n "$RESUME" ] || write_run_info "$RUN_DIR" "submit    submit_single_geometry.sh $MODE: $CPUS CPUs, $TIME" \
+[ -n "$RESUME" ] || write_run_info "$RUN_DIR" "submit    submit_single_geometry.sh $MODE: $NODES node(s) x $CPUS CPUs, $TIME" \
                                    "geometry  $(tail -n 1 "$RUN_DIR/geometries.csv")" "args      ${ARGS[*]}"
 
+if [ "$NODES" -gt 1 ]; then                                # one array task per node, then the merge
+    JOBID=$(sbatch --parsable -J "$RUN_NAME" -c "$CPUS" --time="$TIME" --array=0-$((NODES - 1)) \
+            -o "$RUN_DIR/logs/%x_%A_%a.out" \
+            "$RUN_DIR/code/chunked_sweep/supercloud/job_shard.sbatch" "$RUN_DIR" "$PY" "${ARGS[@]}")
+    MJOB=$(sbatch --parsable -J "${RUN_NAME}_merge" -c 2 --time=04:00:00 --dependency=afterany:"$JOBID" \
+           -o "$RUN_DIR/logs/%x_%j.out" \
+           "$RUN_DIR/code/chunked_sweep/supercloud/job_geometry.sbatch" "$RUN_DIR" "$PY" "${ARGS[@]}" --merge-only)
+    echo "array job $JOBID ($NODES nodes), merge job $MJOB" >> "$RUN_DIR/run_info.txt"
+    echo "submitted array job $JOBID ($NODES nodes) and merge job $MJOB -> $RUN_DIR"
+    echo "  status:   LLstat    (or: squeue -u $USER)"
+    echo "  logs:     ls $RUN_DIR/logs/"
+    echo "  per node: sacct -j $JOBID -X --format=JobID%20,State%15,ExitCode,Elapsed,NodeList%20"
+    echo "  results:  written by the merge job once every node has ended (a failed or timed-out node: resume)"
+    echo "  resume:   bash $SC_DIR/submit_single_geometry.sh --resume $RUN_DIR   (after both jobs have ended)"
+    exit 0
+fi
 JOBID=$(sbatch --parsable -J "$RUN_NAME" -c "$CPUS" --time="$TIME" -o "$RUN_DIR/logs/%x_%j.out" \
         "$RUN_DIR/code/chunked_sweep/supercloud/job_geometry.sbatch" "$RUN_DIR" "$PY" "${ARGS[@]}")
 echo "job $JOBID" >> "$RUN_DIR/run_info.txt"

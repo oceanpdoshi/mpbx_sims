@@ -19,6 +19,10 @@ one set of result files per geometry.
     python run_geometry.py --out OUT --geom-csv geometries.csv --row 3          one row (0-based)
     python run_geometry.py --out OUT --geom-csv geometries.csv --task 2 --n-tasks 10
                                     rows 2, 12, 22, ... (one task of a multi-geometry sweep)
+    python run_geometry.py --out OUT --geom-csv geometries.csv --row 0 --shard 2 --n-shards 8
+                                    one geometry on several nodes: solve share 2 (0-based) of its
+                                    wavelengths, merge nothing. When all 8 have ended, run once with
+                                    --merge-only --n-shards 8 (submit_single_geometry.sh NODES does this)
   options
     --dry-run              print grids, work units, cost / memory / file-size estimates; solve nothing
     --test                 tiny configuration (sweep_config.TEST_CHUNKS), minutes on a laptop
@@ -48,6 +52,8 @@ previous one (warm start, ~2x faster). Units go to a pool of worker processes, e
 its own cores before JAX is imported. Geometries are queued one after the other, so the workers
 start on the next geometry while the last units of the previous one finish; each geometry is
 merged into its result files as soon as all of its units are done.
+With --shard (one geometry on several nodes) the units are shorter and are dealt out to the shards;
+the shards share the geometry's work/ folder and leave the merge to a separate --merge-only run.
 """
 from __future__ import annotations
 
@@ -56,11 +62,13 @@ import concurrent.futures as cf
 import csv
 import dataclasses
 import datetime
+import glob
 import io
 import json
 import math
 import multiprocessing as mp
 import os
+import platform
 import shutil
 import sys
 import time
@@ -682,6 +690,53 @@ def make_units(plan, n_workers, units_per_worker, min_run=3):
 
 
 # --------------------------------------------------------------------------------------
+# Shards: one geometry on several nodes (--shard k --n-shards N)
+# --------------------------------------------------------------------------------------
+def make_shards(plan, n_shards):
+    """The geometry's work units dealt out to ``n_shards`` nodes: one list of units per shard. Every
+    shard computes this on its own, so it may depend on nothing but the plan and ``n_shards`` (not on
+    the node's CPUs or on what is solved already), or wavelengths could be left out. The units are as
+    short as useful: 2 λ for two shards, else 1 (spreading the λ out gains more than warm starts)."""
+    units = make_units(plan, 10 ** 9, 1.0, min_run=2 if n_shards == 2 else 1)
+    shards, load = [[] for _ in range(n_shards)], [0.0] * n_shards
+    for u in units:                                           # longest first, to the least loaded shard
+        k = load.index(min(load))
+        shards[k].append(u)
+        load[k] += u["cost"]
+    return shards
+
+
+def _write_json(path, obj, **kw):
+    """Write a JSON file in one step: another node never reads a half-written one."""
+    tmp = f"{path}.{platform.node()}.{os.getpid()}.part"
+    with open(tmp, "w") as f:
+        json.dump(obj, f, **kw)
+    try:
+        os.replace(tmp, path)
+    except OSError:
+        os.remove(tmp)
+        raise
+
+
+def read_shard_logs(work, plan):
+    """(notes, failed) of a sharded geometry for its merge: the shards' notes, and every λ of the plan
+    without a result file (also the second solve at a chunk seam), with its error if a shard logged one."""
+    notes, errors = [], {}
+    for p in sorted(glob.glob(os.path.join(work, "shardlog_*.json"))):
+        with open(p) as f:
+            log = json.load(f)
+        notes += [n for n in log["notes"] if n not in notes]
+        errors.update({tag: err for tag, err in log["failed"]})
+    failed = []
+    for c in plan["chunks"]:
+        for lam in c["lams"]:
+            if not os.path.exists(lam_path(work, c["name"], lam)):
+                tag = f"{c['name']} λ={lam:.3f}"
+                failed.append((plan["name"], tag, errors.get(tag, "not solved (see the shard logs)")))
+    return notes, failed
+
+
+# --------------------------------------------------------------------------------------
 # Worker process
 # --------------------------------------------------------------------------------------
 _W = {}
@@ -787,6 +842,11 @@ def _trim_warm(warm, n):
     return {p: (om, list(k)[:n], list(ev)[:n], list(ng)[:n]) for p, (om, k, ev, ng) in warm.items()}
 
 
+def lam_path(work, chunk_name, lam):
+    """The result file of one wavelength (results_io.merge_geometry reads the same names)."""
+    return os.path.join(work, chunk_name, f"lam_{lam * 1e3:08.2f}nm.h5")
+
+
 def run_unit(unit, plan, work):
     """Solve one work unit; returns (number solved, notes)."""
     R, M, np, jax = _W["R"], _W["M"], _W["np"], _W["jax"]
@@ -809,7 +869,7 @@ def run_unit(unit, plan, work):
     nev_max = nev + plan["nev_extra"]
     store = plan["fields"] == "all"
     notes, warm, n_done = [], None, 0
-    timing = os.path.join(work, f"timing_{os.getpid()}.jsonl")
+    timing = os.path.join(work, f"timing_{platform.node()}_{os.getpid()}.jsonl")   # (shards share work/)
 
     def settings(n):
         return M.SolverSettings(nev=n if plan["use_parity"] else 2 * n, use_parity=plan["use_parity"],
@@ -818,7 +878,7 @@ def run_unit(unit, plan, work):
 
     failures = []
     for lam in unit["lams"]:
-        path = os.path.join(d, f"lam_{lam * 1e3:08.2f}nm.h5")
+        path = lam_path(work, c["name"], lam)
         done = _existing_ok(path, plan, c) if os.path.exists(path) else None
         if done:
             warm = None                                       # chain broken: the next solve starts cold
@@ -980,6 +1040,11 @@ def main():
     ap.add_argument("--row", type=int, default=None, help="0-based row of --geom-csv")
     ap.add_argument("--task", type=int, default=None, help="this task's index (rows task, task+n_tasks, ...)")
     ap.add_argument("--n-tasks", type=int, default=1)
+    ap.add_argument("--shard", type=int, default=None,
+                    help="solve only this share (0-based) of each geometry's wavelengths, without merging "
+                         "(one geometry on several nodes)")
+    ap.add_argument("--n-shards", type=int, default=1,
+                    help="number of shards; with --merge-only: merge what the shards solved")
     ap.add_argument("--fields", choices=("all", "none"), default="all")
     ap.add_argument("--cores-per-worker", type=int, default=2)
     ap.add_argument("--max-cores", type=int, default=None, help="use at most this many of the task's CPUs")
@@ -999,6 +1064,17 @@ def main():
             stream.reconfigure(encoding="utf-8")
         except Exception:                                     # noqa: BLE001
             pass
+
+    sharded = a.n_shards > 1 or a.shard is not None
+    if a.n_shards < 1 or (a.shard is not None and not 0 <= a.shard < a.n_shards):
+        raise SystemExit(f"--shard {a.shard} must be in [0, --n-shards={a.n_shards})")
+    if sharded and a.task is not None:
+        raise SystemExit("--shard / --n-shards (one geometry on several nodes) cannot be combined with "
+                         "--task (several geometries, one per task)")
+    if a.shard is not None and a.merge_only:
+        raise SystemExit("--merge-only merges all shards: leave out --shard")
+    if sharded and a.shard is None and not (a.merge_only or a.dry_run):
+        raise SystemExit(f"--n-shards {a.n_shards} needs --shard (or --merge-only / --dry-run)")
 
     from utils.setup_jax import setup_jax
     setup_jax("cpu", verbose=False)                           # tfln_rib imports mpbjax (no solve here)
@@ -1025,10 +1101,20 @@ def main():
         plan = geometry_plan(e, chunks, step, a.fields, only)
         gdir = os.path.join(a.out, e["name"])
         work = os.path.join(gdir, "work")
-        units = make_units(plan, n_workers, a.units_per_worker)
+        if sharded:
+            shards = make_shards(plan, a.n_shards)
+            units = shards[a.shard] if a.shard is not None else [u for s in shards for u in s]
+        else:
+            units = make_units(plan, n_workers, a.units_per_worker)
         if not any(c["lams"] for c in plan["chunks"]):
             raise SystemExit("no wavelengths to solve (check --lams against the chunk ranges and --step)")
         print_plan(plan, units, n_workers, cpw)
+        if sharded:
+            n_lam = [sum(len(u["lams"]) for u in s) for s in shards]
+            cost = [sum(u["cost"] for u in s) for s in shards]
+            print(f"  {a.n_shards} shards (nodes): {min(n_lam)}-{max(n_lam)} of {sum(n_lam)} λ each, the most loaded "
+                  f"one has {max(cost) / sum(cost):.1%} of the cost"
+                  + (f"; this is shard {a.shard}: {n_lam[a.shard]} λ" if a.shard is not None else ""), flush=True)
         if a.dry_run:
             continue
         plan["mpbx_commit"] = mpbx_commit
@@ -1063,8 +1149,11 @@ def main():
                 write_plan = False
                 plan = dict(old, warnings=plan["warnings"], mpbx_commit=mpbx_commit)
         if write_plan:
-            with open(plan_path, "w") as f:
-                json.dump(plan, f, indent=1)
+            try:
+                _write_json(plan_path, plan, indent=1)
+            except PermissionError:                           # Windows: another shard is reading / writing it
+                if a.shard is None or not os.path.exists(plan_path):
+                    raise                                     # (else that shard's plan is the same one)
         jobs.append((plan, gdir, work, [] if a.merge_only else units))
     if a.dry_run or not jobs:
         return
@@ -1074,6 +1163,13 @@ def main():
     left = {plan["name"]: len(units) for plan, _, _, units in jobs}
 
     def finish(plan, gdir, work):
+        if a.shard is not None:                               # the other shards may still be solving
+            print(f"  [{plan['name']}] shard {a.shard} of {a.n_shards} done; merged later by --merge-only", flush=True)
+            return
+        if sharded:                                           # --merge-only of a sharded geometry
+            nt, fl = read_shard_logs(work, plan)
+            notes.setdefault(plan["name"], []).extend(nt)
+            failed.extend(fl)
         try:
             info = results_io.merge_geometry(gdir, plan, notes.get(plan["name"], []),
                                              failed=[f for f in failed if f[0] == plan["name"]])
@@ -1114,6 +1210,12 @@ def main():
                 except Exception as e:                        # noqa: BLE001  one bad unit must not stop the rest
                     failed.append((plan["name"], tag, repr(e)))
                     print(f"  [{n_fin}/{len(todo)}] {tag}: FAILED {e!r}", flush=True)
+                if a.shard is not None:                       # for the merge, which runs in another job
+                    mine = [f[1:] for f in failed if f[0] == plan["name"]]
+                    if mine or notes.get(plan["name"]):
+                        _write_json(os.path.join(work, f"shardlog_{platform.node()}_{os.getpid()}.json"),
+                                    dict(shard=a.shard, n_shards=a.n_shards, notes=notes.get(plan["name"], []),
+                                         failed=mine))
                 left[plan["name"]] -= 1
                 if left[plan["name"]] == 0:
                     finish(plan, gdir, work)
