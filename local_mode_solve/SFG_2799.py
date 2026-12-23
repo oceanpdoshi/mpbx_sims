@@ -53,6 +53,7 @@ from analyze_sims_common import (DPI, FH_REF_LINES_NM, MPBX_SIMS_DIR, build_geom
                                  read_modes, read_tracks, sweep_colors, te00_interpolants)
 from analyze_sfg_common import (plot_sfg2d_map, plot_sfg2d_transfer, plot_sfg_sweep_transfer, sfg2d_flat_points,
                                 sfg2d_maps, sfg2d_transfer, sfg_arrays, sfg_sweep_transfers)
+from qpm_tools import SWEEP_NANOLN_20C
 
 # Geometry to analyze [nm]: t_LN = 380-410 nm in 2 nm steps, W_wg = 1300-1900 nm in 50 nm steps
 T_LN_NM = 400
@@ -84,7 +85,7 @@ PERIOD_FINE_STEP_UM = 0.1    # thinner, unlabelled map contours at the multiples
 SFG2D_TABLE_STEP_NM = 10     # (lambda_1, lambda_2) grid step of the saved Delta_k table [nm] (SAVE_TABLES)
 
 # 2D-SFG transfer functions (section 5)
-L_POL_MM = 4             # poled length of the device [mm] (sections 5 and 6)
+L_POL_MM = 0.4             # poled length of the device [mm] (sections 5 and 6)
 L_POL_UM = L_POL_MM * 1e3
 SFG2D_TF_STEP_NM = 0.1   # coarse grid of the tuned wavelength [nm] (refined where the transfer function is non-zero)
 
@@ -92,11 +93,12 @@ SFG2D_TF_STEP_NM = 0.1   # coarse grid of the tuned wavelength [nm] (refined whe
 LAMBDA_2_SWP = np.arange(1250, 1350 + 10 / 2, 10)       # lambda_2 values, one curve each [nm]
 # LAMBDA_2_SWP = np.arange(1000, 1100 + 5/2.0, 5.0)
 LAMBDA_1_SWP = np.arange(1000, 1100 + 0.5 / 2.0, 0.5)   # lambda_1 grid [nm] (refined where the curves are non-zero)
-POLING_PERIOD_SWP_UM = 2.584  # poling period of the device [um] (2.849: phase-matches 1050 + 1300 nm at 400 nm / 1.6 um)
+POLING_PERIOD_SWP_UM = 2.860  # poling period of the device [um] (2.849: phase-matches 1050 + 1300 nm at 400 nm / 1.6 um)
 ISOSBESTIC_PTS = [584.0, 570.0, 548.0, 525.0]  # isosbestic points to mark on the transfer plots [nm]
 
 #%% Paths (MPBX_SIMS_DIR, in analyze_sims_common.py, depends on the platform: macOS or Windows)
-SWEEP_DIR = os.path.join(MPBX_SIMS_DIR, "tLN380-410_etch380-410_w1300-1900_sw70_clad1350nmSiO2_VASE-unproc_11-22-2026")
+# SWEEP_DIR = os.path.join(MPBX_SIMS_DIR, "tLN380-410_etch380-410_w1300-1900_sw70_clad1350nmSiO2_VASE-unproc_11-22-2026")
+SWEEP_DIR = os.path.join(MPBX_SIMS_DIR, SWEEP_NANOLN_20C)
 if not os.path.isdir(SWEEP_DIR):
     raise FileNotFoundError(f"Sweep folder not found: {SWEEP_DIR}")
 
