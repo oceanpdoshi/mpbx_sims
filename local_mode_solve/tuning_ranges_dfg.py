@@ -40,7 +40,10 @@ DPI = 300
 
 C_M_PER_S = 299_792_458.0  # speed of light [m/s]
 
-LAMP_RANGE_NM = (400.0, 600.0)  # the pump can be set anywhere in this range [nm]
+# QD laser and Indie for lamdba < 594nm.
+# DFB_LASER_LINES = (399, 405, 450, 488, 515, 532, 561, 594)
+
+LAMP_RANGE_NM = (400.0, 455.0)  # the pump can be set anywhere in this range [nm]
 LAMP_STEP_NM = 50.0             # grid step [nm]: lines at the multiples of this step inside LAMP_RANGE_NM
 N_DENSE = 1001                  # lambda_p samples for the shaded envelope and the Delta lambda_i curves
 X_MINOR_STEP_NM = 10            # minor x ticks and vertical minor grid lines every this many nm; None for none
